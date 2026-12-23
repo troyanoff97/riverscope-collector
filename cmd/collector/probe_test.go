@@ -87,14 +87,16 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestLoopback exercises the HTTP transport and the KICK v2 page decoder.
+type loopbackFixture struct {
+	*provider
+	served  *atomic.Int64
+	records int
+	bytes   int
+}
+
 // All requests are forcibly routed to the local server before network I/O.
-func TestLoopback(t *testing.T) {
-	if os.Getenv("RIVERSCOPE_PROBE") != "1" {
-		t.Skip("opt-in only")
-	}
-	const rate, seconds, workers = 5000, 20, 32
-	const count = rate * seconds
+func newLoopback(t testing.TB, workers int) loopbackFixture {
+	t.Helper()
 	records := make([]map[string]any, 12)
 	for n := range records {
 		records[n] = map[string]any{"channel": map[string]string{"slug": fmt.Sprintf("fixture-%d", n)}, "title": "Synthetic tournament", "broadcaster_user": map[string]string{"username": fmt.Sprint("Example", n)}, "thumbnail": "https://images.kick.com/example.jpg", "has_mature_content": false}
@@ -109,10 +111,10 @@ func TestLoopback(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	local, _ := url.Parse(server.URL)
 	tr := &http.Transport{MaxIdleConnsPerHost: workers, MaxConnsPerHost: workers}
-	defer tr.CloseIdleConnections()
+	t.Cleanup(tr.CloseIdleConnections)
 	c := &http.Client{Timeout: 3 * time.Second, Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		copy := r.Clone(r.Context())
 		copy.URL.Scheme = local.Scheme
@@ -120,7 +122,49 @@ func TestLoopback(t *testing.T) {
 		copy.Host = local.Host
 		return tr.RoundTrip(copy)
 	})}
-	p := newProvider("kick", "", "", c)
+	return loopbackFixture{newProvider("kick", "", "", c), &served, len(records), len(body)}
+}
+
+// BenchmarkLoopbackCapacity keeps a fixed number of clients busy without pacing.
+func BenchmarkLoopbackCapacity(b *testing.B) {
+	for _, workers := range []int{1, 4, 8, 16, 32, 64} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			p := newLoopback(b, workers)
+			ctx := b.Context()
+			var next atomic.Int64
+			var group sync.WaitGroup
+			b.ResetTimer()
+			for range workers {
+				group.Add(1)
+				go func() {
+					defer group.Done()
+					for next.Add(1) <= int64(b.N) {
+						rows, _, err := p.kickPage(ctx, nil, "1", "")
+						if err != nil || len(rows) != p.records {
+							b.Errorf("got %d records, err=%v", len(rows), err)
+							return
+						}
+					}
+				}()
+			}
+			group.Wait()
+			b.StopTimer()
+			if p.served.Load() != int64(b.N) {
+				b.Fatalf("unexpected fixture hits %d", p.served.Load())
+			}
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "requests/s")
+		})
+	}
+}
+
+// TestLoopback exercises the HTTP transport and the KICK v2 page decoder.
+func TestLoopback(t *testing.T) {
+	if os.Getenv("RIVERSCOPE_PROBE") != "1" {
+		t.Skip("opt-in only")
+	}
+	const rate, seconds, workers = 5000, 20, 32
+	const count = rate * seconds
+	p := newLoopback(t, workers)
 	durations := make([]time.Duration, count)
 	jobs := make(chan int, workers)
 	var failures atomic.Int64
@@ -135,7 +179,7 @@ func TestLoopback(t *testing.T) {
 			defer group.Done()
 			for i := range jobs {
 				rows, _, err := p.kickPage(ctx, nil, "1", "")
-				if err != nil || len(rows) != len(records) {
+				if err != nil || len(rows) != p.records {
 					failures.Add(1)
 				}
 				durations[i] = time.Since(scheduled(i))
@@ -152,8 +196,8 @@ func TestLoopback(t *testing.T) {
 	close(jobs)
 	group.Wait()
 	elapsed := time.Since(start)
-	if served.Load() != count {
-		t.Fatalf("unexpected fixture hits %d", served.Load())
+	if p.served.Load() != count {
+		t.Fatalf("unexpected fixture hits %d", p.served.Load())
 	}
 	slices.Sort(durations)
 	report := map[string]any{
@@ -161,7 +205,7 @@ func TestLoopback(t *testing.T) {
 		"started_at": start.UTC(), "workers": workers, "target_rps": rate, "requests": count,
 		"achieved_rps": float64(count) / elapsed.Seconds(), "duration_s": elapsed.Seconds(),
 		"p95_ms": float64(durations[count*95/100-1]) / 1e6, "errors": failures.Load(),
-		"records_per_response": len(records), "response_bytes": len(body),
+		"records_per_response": p.records, "response_bytes": p.bytes,
 		"go": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU(),
 		"recovery": interruptedTransfer(t),
 	}

@@ -121,7 +121,7 @@ docker build -t riverscope-collector .
 docker run --rm -p 127.0.0.1:8080:8080 riverscope-collector
 ```
 
-The service listens on `PORT` or 8080. CORS permits the RiverScope GitHub Pages origin and local development on loopback addresses. Set `ALLOWED_ORIGIN` for one additional exact origin. CORS controls browser access. Protect public deployments with edge rate limits.
+The service listens on `PORT` or 8080. Set `RIVERSCOPE_LOOPBACK=1` to bind only to 127.0.0.1 when running the binary on your workstation. CORS permits the RiverScope GitHub Pages origin and local development on loopback addresses. Set `ALLOWED_ORIGIN` for one additional exact origin. CORS controls browser access. Protect public deployments with edge rate limits.
 
 For a static site build, `./collector snapshot -out dist/feeds` writes `youtube-poker.json` and `youtube-cs2.json` directly from the two Atom feeds. Each file is replaced atomically. The command exits with an error if either source fails. Publish only current snapshots as temporary site assets, refresh regularly and expire old copies. Keep them out of Git, training corpora and offline archives.
 
@@ -148,3 +148,11 @@ The last command overwrites [reports/loopback.json](reports/loopback.json). It r
 The rate is deliberately paced. It measures local HTTP and JSON processing capacity at this target. It excludes public networks, provider authentication, database writes and browser rendering. Hardware and Go runtime details are in the report.
 
 The separate recovery check cuts a 1 MiB transfer at byte 262,144, returns HTTP 429 on the next attempt and serves the remaining range on the third. The completed file matched the expected SHA-256 after 3.01 seconds. The regular test suite repeats this failure sequence and covers schema drift, concurrent refreshes, quota exhaustion, invalid inputs and credential redaction.
+
+## Optional unpaced benchmark
+
+```sh
+go test -run '^$' -bench '^BenchmarkLoopbackCapacity$' -benchtime=10000x -count=3 -cpu=8 ./cmd/collector
+```
+
+This reuses the loopback fixture and decoder with 1 to 64 workers, each requesting the next page immediately. Eight workers had the highest median in this [short local run](reports/capacity.md) at 27,440 requests/s. Results varied widely between trials. This measures local HTTP and JSON processing only. The command leaves the paced report unchanged.
