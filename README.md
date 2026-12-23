@@ -150,6 +150,10 @@ UTC timestamps approximate radio reception and can differ from YouTube playback.
 
 [Ask about the poker hand](https://troyanoff97.github.io/riverscope-engine/#speech/wpt) in an archived WPT Rolling Thunder broadcast excerpt. The [engine](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/speech.md) transcribes the licensed Wikimedia copy, indexes the English speech and Russian translation, and cites the original YouTube video. Questions use `domain=speech`, `recording=wpt` and `mature=true`. The live catalog remains separate.
 
+### WildsBet viewing notes
+
+[Ask about the casino stream](https://troyanoff97.github.io/riverscope-engine/#speech/wildsbet) with `domain=speech`, `recording=wildsbet` and `mature=true`. Seven manually written notes carry observation times in UTC and return `kind=observation`. Questions about the live start require a fresh matching CC entry and return `kind=broadcast`. Neither response is a speech transcript. See [source and attribution](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/watch.md#wildsbet-example).
+
 ### Finding licensed broadcasts
 
 `GET /v1/radio/candidates?topic=poker` also accepts `casino`. The [live monitor](https://troyanoff97.github.io/riverscope-engine/#speech/watch) checks these candidates and the main directories for separate, authorized simulcasts. It uses the shared YouTube search budget and [filters live videos by license](https://developers.google.com/youtube/data/reference/rest/v3/search/list#videoLicense). The collector caches IDs separately for six hours and rechecks live status and [`status.license`](https://developers.google.com/youtube/data/reference/rest/v3/videos#status.license) every five minutes on demand. Failed requests also observe those intervals. Results use `mode=creativeCommon`, preserve age labels and may be empty. A CC BY label alone does not authorize downloading audio from YouTube. The monitor requires an explicitly licensed Podcasting 2.0 live feed or a broadcaster permission document before connecting to an independent MP3.

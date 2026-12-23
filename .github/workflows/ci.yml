@@ -43,6 +43,10 @@ jobs:
             -d '{"question":"Кто собрал стрит на ривере?","domain":"speech","recording":"wpt","mature":true}' \
             -o "$RUNNER_TEMP/wpt.json" http://127.0.0.1:8080/v1/ask
           jq -e '.mode == "hosted model · extractive" and .sources[0].start_seconds == 163.25 and (.sources[0].source | endswith("InFMhKlDIxU&t=163s")) and (.sources[0].text | contains("Broadway"))' "$RUNNER_TEMP/wpt.json"
+          curl -fsS --max-time 55 -H 'Content-Type: application/json' \
+            -d '{"question":"Когда сменилась игра?","domain":"speech","recording":"wildsbet","mature":true}' \
+            -o "$RUNNER_TEMP/observations.json" http://127.0.0.1:8080/v1/ask
+          jq -e '.mode == "hosted model · extractive" and .sources[0].kind == "observation" and .sources[0].observed_at == "2026-12-23T14:57:49Z" and (.sources[0].source | endswith("JcPFo0ikwEY"))' "$RUNNER_TEMP/observations.json"
           curl -fsS --max-time 10 -o "$RUNNER_TEMP/radio.json" http://127.0.0.1:8080/v1/radio
           jq -e '.station == "WWG98" and (.status | type == "string") and .status != "offline" and (.segments | type == "array")' "$RUNNER_TEMP/radio.json"
           curl -fsS --max-time 10 http://127.0.0.1:8080/v1/watch \
