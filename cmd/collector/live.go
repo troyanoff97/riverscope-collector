@@ -40,9 +40,9 @@ type feed struct {
 type topic struct{ twitch, kick, youtube string }
 
 var topics = map[string]topic{
-	"poker":  {"Poker", "Poker", "poker tournament|poker live"},
-	"cs2":    {"Counter-Strike", "Counter-Strike 2", "Counter Strike 2 esports"},
-	"casino": {"Slots", "Slots & Casino", "casino blackjack|roulette|casino live -bonus -promo"},
+	"poker":  {"Poker", "Poker", "poker"},
+	"cs2":    {"Counter-Strike", "Counter-Strike 2", "CS2"},
+	"casino": {"Slots", "Slots & Casino", "casino"},
 }
 
 var (

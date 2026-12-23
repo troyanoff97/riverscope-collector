@@ -40,7 +40,7 @@ func TestYouTubeRechecksLiveStatus(t *testing.T) {
 		switch r.URL.Path {
 		case "/youtube/v3/search":
 			searches++
-			if q.Get("type") != "video" || q.Get("eventType") != "live" || q.Get("q") != topics["casino"].youtube || q.Get("safeSearch") != "strict" {
+			if q.Get("type") != "video" || q.Get("eventType") != "live" || q.Get("q") != topics["casino"].youtube || q.Get("safeSearch") != "moderate" || q.Get("order") != "viewCount" {
 				t.Fatal("invalid discovery query")
 			}
 			return response(200, `{"items":[{"id":{"videoId":"live"}},{"id":{"videoId":"second"}},{"id":{"videoId":"second"}},{"id":{"videoId":"bad"}},{"id":{"videoId":"ended"}},{"id":{"videoId":"future"}},{"id":{"videoId":"archive"}}]}`), nil
@@ -101,6 +101,9 @@ func TestYouTubeDiscoveryBudget(t *testing.T) {
 			return youtubeAtomFixture(channels["cs2"]), nil
 		case "/youtube/v3/search":
 			searches++
+			if r.URL.Query().Get("safeSearch") != "strict" || r.URL.Query().Get("q") != "CS2" {
+				t.Fatal("expected a topic-specific search")
+			}
 			return response(200, `{"items":[]}`), nil
 		default:
 			t.Fatal("empty candidate list should skip verification")

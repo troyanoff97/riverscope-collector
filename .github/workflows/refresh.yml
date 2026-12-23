@@ -3,7 +3,8 @@ name: Refresh stream index
 on:
   workflow_dispatch:
   schedule:
-    - cron: '9,39 * * * *'
+    - cron: '9 * * * *'
+    - cron: '39 * * * *'
 
 permissions: {}
 concurrency:
@@ -13,9 +14,11 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 9
     steps:
       - name: Refresh and verify all six feeds
+        env:
+          DISCOVER: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '9 * * * *' }}
         run: |
           python3 - <<'PY'
           import json
@@ -26,7 +29,19 @@ jobs:
           from urllib.error import HTTPError
           from urllib.request import Request, urlopen
 
-          endpoint = "https://riverscope-collector.onrender.com/v1/refresh"
+          origin = "https://riverscope-collector.onrender.com"
+          endpoint = origin + "/v1/refresh"
+          topics = ("casino", "poker", "cs2")
+
+          # Warm the collector's live ID cache once per hour. The other run
+          # only verifies current uploads and surviving candidates.
+          if os.environ.get("DISCOVER") == "true":
+              for topic in topics:
+                  try:
+                      with urlopen(origin + "/v1/live/youtube?topic=" + topic, timeout=105) as response:
+                          response.read(512 * 1024)
+                  except (OSError, HTTPException):
+                      print(f"::warning::YouTube discovery unavailable for {topic}")
 
           def timestamp(value, max_age):
               instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -42,16 +57,21 @@ jobs:
               feeds = {(f["provider"], f["topic"]): f for f in result["feeds"]}
               rows = [
                   f"[RiverScope](https://troyanoff97.github.io/riverscope-engine/#live/kick) · {cycle}",
-                  "", "| Feed | Items | Collected |", "| --- | ---: | --- |",
+                  "", "| Feed | Mode | Items | Live | Collected |", "| --- | --- | ---: | ---: | --- |",
               ]
               for provider, max_age in (("kick", 120), ("youtube", 1000)):
-                  for topic in ("cs2", "poker", "casino"):
+                  for topic in topics:
                       feed = feeds[provider, topic]
                       count = feed["items"]
                       if type(count) is not int or not 0 <= count <= 24:
                           raise ValueError("invalid count")
                       stamp = timestamp(feed["fetched_at"], max_age)
-                      rows.append(f"| {provider} / {topic} | {count} | {stamp} |")
+                      live, mode = feed["live"], feed["mode"]
+                      if type(live) is not int or not 0 <= live <= count or mode not in {"search", "streams", "atom"}:
+                          raise ValueError("invalid live count or mode")
+                      if feed.get("fallback"):
+                          print(f"::warning::Using channel feed for {topic} after API failure")
+                      rows.append(f"| {provider} / {topic} | {mode} | {count} | {live} | {stamp} |")
               return "\n".join(rows)
 
           # Allow a cold start, then leave a full minute between refresh requests.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -54,9 +55,14 @@ func (p *provider) youtubeIDs(ctx context.Context, key string, allowDiscovery bo
 		return nil, errThrottled
 	}
 	p.used++
+	safety := "strict"
+	if key == "casino" {
+		// This category is age gated both at display and retrieval time.
+		safety = "moderate"
+	}
 	q := url.Values{
 		"part": {"snippet"}, "type": {"video"}, "eventType": {"live"}, "q": {topics[key].youtube},
-		"maxResults": {"24"}, "safeSearch": {"strict"},
+		"maxResults": {"24"}, "safeSearch": {safety}, "order": {"viewCount"}, "fields": {"items(id/videoId)"},
 	}
 	var res struct {
 		Items []struct{ ID struct{ VideoID string } }
@@ -75,6 +81,7 @@ func (p *provider) youtubeIDs(ctx context.Context, key string, allowDiscovery bo
 		}
 		ids = append(ids, row.ID.VideoID)
 	}
+	slog.Info("YouTube discovery", "topic", key, "candidates", len(ids), "searches_today", p.used)
 	p.discoveries[key] = discovery{time.Now(), ids}
 	return ids, nil
 }
@@ -153,6 +160,7 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, m
 		return nil, errSchema
 	}
 	verified := make(map[string]item)
+	reportedLive := 0
 	for _, row := range res.Items {
 		s, d := row.Snippet, row.LiveStreamingDetails
 		if !slices.Contains(ids, row.ID) || row.Status.PrivacyStatus != "public" || s.Title == "" || s.ChannelTitle == "" {
@@ -168,6 +176,7 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, m
 		}
 		switch s.LiveBroadcastContent {
 		case "live":
+			reportedLive++
 			start, err := time.Parse(time.RFC3339, d.ActualStartTime)
 			if err != nil || start.IsZero() || start.After(time.Now()) || d.ActualEndTime != "" {
 				continue
@@ -192,5 +201,6 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, m
 			}
 		}
 	}
+	slog.Info("YouTube verification", "candidates", len(found), "requested", len(ids), "returned", len(res.Items), "reported_live", reportedLive, "verified_live", len(live), "uploads", len(uploads))
 	return append(live, uploads...), nil
 }
