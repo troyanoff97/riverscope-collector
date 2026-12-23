@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -102,7 +103,7 @@ func (p *provider) youtubeFeed(ctx context.Context, key string, allowDiscovery b
 
 	ids, err := p.youtubeIDs(ctx, key, allowDiscovery)
 	if err == nil {
-		items, err = p.youtubeVideos(ctx, ids, channel, key == "casino")
+		items, err = p.youtubeVideos(ctx, ids, channel, key)
 	}
 	if err == nil {
 		if len(items) == 0 && atomErr != nil {
@@ -123,9 +124,27 @@ func (p *provider) youtubeFeed(ctx context.Context, key string, allowDiscovery b
 	return atom, "atom", fallback, nil
 }
 
+// Live search can return unrelated popular shows and explicitly labeled replays.
+// Trust the curated channel's topic, but require evidence for wider search hits.
+var youtubeTopics = map[string]*regexp.Regexp{
+	"casino": regexp.MustCompile(`(?i)casino|казино|слот|рулетк|блэкджек|\bslots?\b|roulette|blackjack|baccarat`),
+	"poker":  regexp.MustCompile(`(?i)poker|покер|hold[ ’']?em|холдем|홀덤|포커|ポーカー|德州撲克`),
+	"cs2":    regexp.MustCompile(`(?i)\bcs[ -]?2\b|кс[ -]?2|counter[ -]?strike`),
+}
+
+var youtubeReplay = regexp.MustCompile(`(?i)re-?run|rebroadcast|повторная трансляция|запись эфира`)
+
+func relevantLive(key string, v item, curated bool) bool {
+	if youtubeReplay.MatchString(v.Title) || youtubeReplay.MatchString(v.Description) {
+		return false
+	}
+	match := youtubeTopics[key]
+	return curated || match.MatchString(v.Channel) || match.MatchString(v.Title) || match.MatchString(v.Description)
+}
+
 // One videos.list call covers at most 24 search IDs and 15 channel uploads.
 // Keep channel order even when YouTube returns the details out of order.
-func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, mature bool) ([]item, error) {
+func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, key string) ([]item, error) {
 	ids := channel
 	for _, id := range found {
 		if !slices.Contains(ids, id) {
@@ -164,7 +183,7 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, m
 		}
 		v := item{
 			URL: youtubeWatch + row.ID, Title: s.Title, Channel: s.ChannelTitle,
-			Mature:      mature || row.ContentDetails.ContentRating.YTRating == "ytAgeRestricted",
+			Mature:      key == "casino" || row.ContentDetails.ContentRating.YTRating == "ytAgeRestricted",
 			Description: descriptionExcerpt(s.Description), Thumbnail: imageURL(s.Thumbnails.Medium.URL),
 			PublishedAt: utcTimestamp(s.PublishedAt),
 		}
@@ -176,6 +195,9 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, m
 			reportedLive++
 			start, err := time.Parse(time.RFC3339, d.ActualStartTime)
 			if err != nil || start.IsZero() || start.After(time.Now()) || d.ActualEndTime != "" {
+				continue
+			}
+			if !relevantLive(key, v, slices.Contains(channel, row.ID)) {
 				continue
 			}
 			v.Live, v.StartedAt = true, start.UTC().Format(time.RFC3339Nano)

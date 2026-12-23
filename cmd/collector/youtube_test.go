@@ -20,7 +20,28 @@ func youtubeAtomFixture(channel string, ids ...string) *http.Response {
 }
 
 func youtubeVideoFixture(id, state, details string) string {
-	return fmt.Sprintf(`{"id":%q,"snippet":{"channelTitle":"Channel","title":"Video","liveBroadcastContent":%q,"defaultAudioLanguage":"en-US"},"status":{"privacyStatus":"public"},"liveStreamingDetails":{%s}}`, id, state, details)
+	return fmt.Sprintf(`{"id":%q,"snippet":{"channelTitle":"Poker Channel","title":"Casino Video","liveBroadcastContent":%q,"defaultAudioLanguage":"en-US"},"status":{"privacyStatus":"public"},"liveStreamingDetails":{%s}}`, id, state, details)
+}
+
+func TestYouTubeLiveRelevance(t *testing.T) {
+	for _, c := range []struct {
+		key           string
+		video         item
+		curated, want bool
+	}{
+		{"poker", item{Title: "Radio show"}, false, false},
+		{"poker", item{Channel: "Poker League"}, false, true},
+		{"poker", item{Title: "Main Event"}, true, true},
+		{"poker", item{Title: "Poker final", Description: "Tournament rerun"}, false, false},
+		{"cs2", item{Title: "RERUN: CS2 highlights"}, true, false},
+		{"cs2", item{Description: "Counter-Strike 2"}, false, true},
+		{"casino", item{Title: "Казино в прямом эфире"}, false, true},
+		{"casino", item{Title: "CS2 finals"}, false, false},
+	} {
+		if relevantLive(c.key, c.video, c.curated) != c.want {
+			t.Errorf("unexpected relevance for %s: %+v", c.key, c.video)
+		}
+	}
 }
 
 func TestYouTubeRechecksLiveStatus(t *testing.T) {
