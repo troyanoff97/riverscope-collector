@@ -29,8 +29,8 @@ RUN case "$TARGETARCH" in \
     tar xzf bin.tgz -C llama --strip-components=1 && \
     find llama -type f ! -name 'lib*.so*' ! -name 'LICENSE*' ! -name llama-server -delete
 RUN curl -fsSL --retry 3 -o engine.tgz \
-      https://codeload.github.com/troyanoff97/riverscope-engine/tar.gz/e575be306e9f0ce443674f3f0ea1843b50523733 && \
-    echo '79b35574b1efb8c90c5cc75ec2ed96f71e0df4376dc20fe6fdbb8767f5c8498a  engine.tgz' | sha256sum -c - && \
+      https://codeload.github.com/troyanoff97/riverscope-engine/tar.gz/c28a523628e933c933a7b29f1f3710a3b1b6580e && \
+    echo 'a80bf35cb99d9224f5c1c604d335e718471f9fad0dca1bd0fc7249a0a2098460  engine.tgz' | sha256sum -c - && \
     mkdir engine && tar xzf engine.tgz -C engine --strip-components=1
 
 FROM python:3.12-slim-bookworm AS hosted

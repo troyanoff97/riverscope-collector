@@ -141,6 +141,8 @@ This binds to `127.0.0.1` and adds Twitch to `/v1/status`. The local client cach
 
 In the hosted image Go is the only public listener. FastAPI builds short-lived SQLite FTS5 indexes from six feeds and retrieves up to three passages. Qwen writes a constrained answer with citations in Russian or English. The [engine](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/stream-rag.md) checks every reference against retrieved evidence. Neither the question nor feed metadata is sent to a separate AI provider. The model receives no provider credentials.
 
+The [speech archive](https://troyanoff97.github.io/riverscope-engine/#speech) searches reviewed English transcripts and Russian translations from two licensed talks. Whisper runs during the [archive build](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/speech.md). Use `domain=speech` with `recording=godot` or `recording=casino` and no live provider or topic. Casino queries require `mature=true`. The response contains cited text, translations and offsets in seconds. A live directory listing supplies metadata only.
+
 | Endpoint | Contract |
 | --- | --- |
 | `POST /v1/ask` | JSON question, 2–180 characters. The gateway allows up to 3 concurrent requests and 30 requests per minute per instance. |
