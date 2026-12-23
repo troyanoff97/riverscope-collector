@@ -35,3 +35,9 @@ jobs:
             -H 'Content-Type: application/json' -d '{"question":"wsop-85","domain":"archive"}' \
             -o "$RUNNER_TEMP/answer.json" http://127.0.0.1:8080/v1/ask
           jq -e '.mode == "hosted model · extractive" and .sources[0].id == "wsop-85" and (.answer | contains("Brian Rast"))' "$RUNNER_TEMP/answer.json"
+          docker exec -i -e LOCAL_LLM_URL=http://127.0.0.1:18081/v1 collector python - <<'PY'
+          from riverscope.hosted import Question, answer
+          fixture = {"provider": "kick", "channel": "example", "text": "Counter-Strike 2"}
+          result = answer(Question(question="Кто в эфире?", domain="streams"), [fixture])
+          assert result["mode"] == "hosted model · cited" and "example [1]" in result["summary"]
+          PY

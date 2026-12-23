@@ -1,7 +1,7 @@
 # RiverScope · Collector
 
 [![Go checks](https://github.com/troyanoff97/riverscope-collector/actions/workflows/ci.yml/badge.svg)](https://github.com/troyanoff97/riverscope-collector/actions/workflows/ci.yml)
-[**Open RiverScope**](https://troyanoff97.github.io/riverscope-engine/) · [Python engine](https://github.com/troyanoff97/riverscope-engine) · [Service health](https://riverscope-collector.onrender.com/healthz) · [YouTube sample](https://riverscope-collector.onrender.com/v1/live/youtube?topic=poker) · [Benchmark record](reports/loopback.json)
+[**Ask RiverScope**](https://troyanoff97.github.io/riverscope-engine/#live/kick) · [Index freshness](https://riverscope-collector.onrender.com/v1/index) · [Scheduled imports](https://github.com/troyanoff97/riverscope-collector/actions/workflows/refresh.yml) · [Python engine](https://github.com/troyanoff97/riverscope-engine) · [Service health](https://riverscope-collector.onrender.com/healthz) · [YouTube sample](https://riverscope-collector.onrender.com/v1/live/youtube?topic=poker) · [Benchmark record](reports/loopback.json)
 
 RiverScope pairs an offline library of game data with a viewer for current broadcasts. This Go service downloads licensed archives, verifies their contents against a supplied checksum and serves short-lived discovery results from YouTube and KICK.
 
@@ -137,14 +137,35 @@ RIVERSCOPE_LOOPBACK=1 RIVERSCOPE_ENABLE_TWITCH=1 ./collector serve
 
 This binds to `127.0.0.1` and adds Twitch to `/v1/status`. The local client caches streams for 90 seconds and recent clips (`&mode=clips`) for ten minutes. See [Twitch registration](https://dev.twitch.tv/docs/authentication/register-app/), [Helix limits](https://dev.twitch.tv/docs/api/guide/) and [developer agreement](https://legal.twitch.com/en/legal/developer-agreement/).
 
-## Deployment
+## Hosted answers and scheduled indexing
 
-The [Render blueprint](render.yaml) uses the included non-root [Docker image](Dockerfile) and probes `/healthz`. This endpoint confirms the process is reachable. Provider credentials and upstream connectivity are checked only when a feed is requested. Set secrets in your hosting dashboard. A free Render instance can [sleep after inactivity](https://render.com/docs/free#spinning-down-on-idle).
+In the hosted image Go is the only public listener. FastAPI builds short-lived SQLite FTS5 indexes from four feeds and retrieves up to three passages. Qwen writes a constrained answer with citations in Russian or English. The [engine](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/stream-rag.md) checks every reference against retrieved evidence. Neither the question nor feed metadata is sent to a separate AI provider. The model receives no provider credentials.
+
+| Endpoint | Contract |
+| --- | --- |
+| `POST /v1/ask` | JSON question, 2–180 characters. The gateway allows up to 3 concurrent requests and 30 requests per minute per instance. |
+| [GET /v1/index](https://riverscope-collector.onrender.com/v1/index) | Model readiness, last complete collection cycle, counts and timestamps for each feed. |
+| `POST /v1/refresh` | An empty JSON object triggers a bounded refresh of the configured CS2 and poker feeds. One refresh per minute per instance. |
 
 ```sh
+curl --max-time 105 -fsS https://riverscope-collector.onrender.com/v1/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"Who is live now?","domain":"streams","provider":"kick","topic":"cs2","locale":"en"}'
+```
+
+[GitHub Actions](.github/workflows/refresh.yml) requests and verifies a refresh at minutes 09 and 39 UTC. Each [run summary](https://github.com/troyanoff97/riverscope-collector/actions/workflows/refresh.yml) reports counts and UTC collection times without recording stream content or questions. The active worker also samples Kick every five minutes and YouTube every fifteen. The service rebuilds its current snapshot on startup. Free instances can sleep between jobs. [GitHub can delay scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) or suspend schedules after 60 days of repository inactivity. Brief broadcasts can be missed.
+
+## Deployment
+
+The [Render blueprint](render.yaml) uses the included non-root [Docker image](Dockerfile) and probes `/healthz`. This endpoint confirms the process is reachable. The hosted worker checks upstream connectivity at startup and on refresh. Use the index endpoint to check model readiness. Set secrets in your hosting dashboard. A free Render instance can [sleep after inactivity](https://render.com/docs/free#spinning-down-on-idle).
+
+```sh
+# The default target includes the pinned Python engine, llama.cpp and Qwen weights.
 docker build -t riverscope-collector .
 docker run --rm -p 127.0.0.1:8080:8080 riverscope-collector
 ```
+
+For the standalone Go binary use `docker build --target collector -t riverscope-go .`. The hosted build pins the Python snapshot, [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13649) and a [Q3_K_S quantization](https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF) of [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) by SHA-256. The upstream model uses the Apache 2.0 license. No weights are checked into this repository.
 
 The service listens on `PORT` or 8080. Set `RIVERSCOPE_LOOPBACK=1` to bind only to 127.0.0.1 when running the binary on your workstation. CORS permits the RiverScope GitHub Pages origin and local development on loopback addresses. Set `ALLOWED_ORIGIN` for one additional exact origin. CORS controls browser access. Protect public deployments with edge rate limits.
 
