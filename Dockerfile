@@ -38,8 +38,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends bzip2 && rm -rf
       "$model/decoder-epoch-99-avg-1.int8.onnx" "$model/joiner-epoch-99-avg-1.int8.onnx" && \
     rm model.tar.bz2
 RUN curl -fsSL --retry 3 -o engine.tgz \
-      https://codeload.github.com/troyanoff97/riverscope-engine/tar.gz/a2551268666047fd7580a75abfa6fcf98a142bb0 && \
-    echo 'a06bfb4c723961a150fc8f2f07d5d4118a8347a2a30f6a9befc734a3b3b75f46  engine.tgz' | sha256sum -c - && \
+      https://codeload.github.com/troyanoff97/riverscope-engine/tar.gz/76c2115e352c7558e8d07b2b783165e10fe5d7f8 && \
+    echo 'f51c75c37cbdfc2933248cf845845c45b552a2d8c456b80579fe683b8940858f  engine.tgz' | sha256sum -c - && \
     mkdir engine && tar xzf engine.tgz -C engine --strip-components=1
 
 FROM python:3.12-slim-bookworm AS hosted
