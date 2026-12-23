@@ -232,7 +232,11 @@ func serve(ctx context.Context) error {
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		return errors.New("invalid PORT")
 	}
-	server := &http.Server{Addr: ":" + port, Handler: handler(providers, os.Getenv("ALLOWED_ORIGIN")), ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10}
+	addr := ":" + port
+	if os.Getenv("RIVERSCOPE_LOOPBACK") == "1" {
+		addr = "127.0.0.1:" + port
+	}
+	server := &http.Server{Addr: addr, Handler: handler(providers, os.Getenv("ALLOWED_ORIGIN")), ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
 	slog.Info("listening", "port", port)
