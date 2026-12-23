@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	_ "time/tzdata"
 )
@@ -18,6 +19,7 @@ type provider struct {
 	name, id, secret     string
 	client               *http.Client
 	gate                 chan struct{}
+	status               atomic.Pointer[sourceStatus]
 	cache                map[string]feed
 	expiry, blockedUntil time.Time
 	token                string
@@ -29,7 +31,9 @@ type provider struct {
 
 func newProvider(name, id, secret string, c *http.Client) *provider {
 	loc, _ := time.LoadLocation("America/Los_Angeles")
-	return &provider{name: name, id: id, secret: secret, client: c, gate: make(chan struct{}, 1), cache: make(map[string]feed), pacific: loc}
+	p := &provider{name: name, id: id, secret: secret, client: c, gate: make(chan struct{}, 1), cache: make(map[string]feed), pacific: loc}
+	p.publish(initialStatus(name, id, secret))
+	return p
 }
 
 var errMissingKeys = errors.New("not_configured")
@@ -71,6 +75,9 @@ func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, 
 	if time.Now().Before(p.blockedUntil) {
 		return feed{}, errThrottled
 	}
+	previous := p.status.Load()
+	progress := sourceStatus{State: "fetching", Mode: previous.Mode, Topic: key, LastSuccess: previous.LastSuccess, LastError: previous.LastError}
+	p.publish(progress)
 	var items []item
 	var err error
 	if atom {
@@ -79,7 +86,8 @@ func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, 
 		items, err = p.query(ctx, t, clips)
 	}
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			p.status.Store(previous)
 			return feed{}, ctx.Err()
 		}
 		p.failures = min(p.failures+1, 7)
@@ -95,11 +103,16 @@ func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, 
 			}
 		}
 		p.blockedUntil = time.Now().Add(delay)
+		progress.State = "backoff"
+		progress.LastError = failureLabel(err)
+		progress.RetryAt = p.blockedUntil.UTC()
+		p.publish(progress)
 		slog.Warn("refresh failed", "source", p.name, "mode", mode, "topic", key, "error", err, "retry_in", delay.String())
 		return feed{}, err
 	}
 	p.failures = 0
 	stamp := time.Now().UTC()
+	p.publish(sourceStatus{State: "ok", Mode: previous.Mode, Topic: key, LastSuccess: stamp})
 	current := feed{Mode: mode, Source: p.name, Items: items, FetchedAt: stamp}
 	p.cache[slot] = current
 	// Expire even when a visitor never returns.
@@ -142,6 +155,9 @@ func handler(providers map[string]*provider, extra string) http.Handler {
 	slots := make(chan struct{}, 128)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, sourceStatuses(providers, time.Now()))
+	})
 	mux.HandleFunc("GET /v1/live/{source}", func(w http.ResponseWriter, r *http.Request) {
 		p := providers[r.PathValue("source")]
 		if p == nil {
@@ -217,7 +233,7 @@ func upstreamClient() *http.Client {
 func serve(ctx context.Context) error {
 	c := upstreamClient()
 	providers := map[string]*provider{}
-	for _, name := range []string{"twitch", "youtube", "kick"} {
+	for _, name := range sourceNames {
 		prefix := strings.ToUpper(name)
 		id, key := os.Getenv(prefix+"_CLIENT_ID"), os.Getenv(prefix+"_CLIENT_SECRET")
 		if name == "youtube" {

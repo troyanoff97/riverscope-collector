@@ -55,6 +55,12 @@ The CLI streams to disk, writes a small checkpoint, then calculates SHA-256 over
 - Success writes `FILE.json` and prints one manifest to stdout. It includes `source`, `url`, the basename in `path`, `sha256`, `bytes` and a UTC `fetched_at`. Diagnostics go to stderr as JSON.
 - Use one writer per destination and only public URLs. Manifest URLs are unredacted. Never pass credentials, signed links or access tokens. The HTTP service cannot initiate arbitrary downloads.
 
+## Source health
+
+[Inspect the live status](https://riverscope-collector.onrender.com/v1/status) or run `curl -fsS http://127.0.0.1:8080/v1/status`. The endpoint reads an in-memory snapshot for each provider without acquiring a refresh slot or spending upstream quota.
+
+Each entry reports its mode (API or Atom), state, last successful refresh time, most recent topic and a bounded error label when applicable. A source in `backoff` reports a UTC `retry_at`. Once that time passes it can retry on demand. A successful refresh clears the error. The last success belongs to the provider and can precede a failed request on a different topic. Restarting the process resets these observations. `idle` means no refresh has been observed yet. `not_configured` indicates missing application credentials.
+
 ## Live discovery
 
 `GET /v1/live/{source}?topic={topic}` accepts the fixed topics `poker`, `cs2` and `casino`. Each response contains one provider, its mode, a UTC fetch time and an array of cards. Clients should render all remote titles and channel names as plain text.
