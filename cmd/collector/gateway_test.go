@@ -30,7 +30,7 @@ func TestRAGOptInAndPreflight(t *testing.T) {
 			t.Fatal(w.Code, w.Header())
 		}
 		if opt != "1" {
-			if w.Header().Get("Access-Control-Allow-Methods") != "GET, OPTIONS" || request(h, "/v1/index", "").Code != 404 {
+			if w.Header().Get("Access-Control-Allow-Methods") != "GET, OPTIONS" || request(h, "/v1/index", "").Code != 404 || request(h, "/v1/radio", "").Code != 404 {
 				t.Fatal("unexpected RAG routes", opt)
 			}
 			w = httptest.NewRecorder()
@@ -63,6 +63,9 @@ func TestRAGRejectsInvalidInput(t *testing.T) {
 		{"POST", "/v1/index", "{}", 405},
 		{"GET", "/v1/index", "{}", 400},
 		{"GET", "/v1/index?url=x", "", 400},
+		{"POST", "/v1/radio", "{}", 405},
+		{"GET", "/v1/radio", "{}", 400},
+		{"GET", "/v1/radio?station=WWG98", "", 400},
 		{"POST", "/v1/ask?", "{}", 400},
 		{"POST", "/v1/refresh?force=1", "{}", 400},
 		{"POST", "/v1/refresh", `{"url":"https://invalid.test"}`, 400},

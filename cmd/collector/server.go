@@ -28,6 +28,7 @@ type provider struct {
 	used                 int
 	day                  string
 	discoveries          map[string]discovery
+	radio                radioCache
 }
 
 func newProvider(name, id, secret string, c *http.Client) *provider {
@@ -187,6 +188,39 @@ func handler(providers map[string]*provider, extra string) http.Handler {
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, sourceStatuses(providers, time.Now()))
 	})
+	refresh := func(w http.ResponseWriter, r *http.Request, fetch func(context.Context) (any, error)) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			message(w, 503, "busy")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		result, err := fetch(ctx)
+		switch {
+		case err == nil:
+			writeJSON(w, 200, result)
+		case errors.Is(err, errMissingKeys):
+			message(w, 503, "not_configured")
+		case errors.Is(err, errThrottled):
+			message(w, 503, "rate_limited")
+		case ctx.Err() != nil:
+			message(w, 504, "timeout")
+		default:
+			message(w, 502, "upstream_unavailable")
+		}
+	}
+	mux.HandleFunc("GET /v1/radio/youtube", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" || r.URL.ForceQuery {
+			message(w, 400, "invalid_query")
+			return
+		}
+		refresh(w, r, func(ctx context.Context) (any, error) {
+			return providers["youtube"].radioLive(ctx)
+		})
+	})
 	mux.HandleFunc("GET /v1/live/{source}", func(w http.ResponseWriter, r *http.Request) {
 		p := providers[r.PathValue("source")]
 		if p == nil {
@@ -206,30 +240,11 @@ func handler(providers map[string]*provider, extra string) http.Handler {
 				return
 			}
 		}
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		default:
-			message(w, 503, "busy")
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
 		// A background sync verifies channel videos and cached live IDs. Only
 		// interactive requests can spend a separate search.list quota entry.
-		result, err := p.collect(ctx, key, mode == "clips", r.Header.Get("X-RiverScope-Sync") != "1")
-		switch {
-		case err == nil:
-			writeJSON(w, 200, result)
-		case errors.Is(err, errMissingKeys):
-			message(w, 503, "not_configured")
-		case errors.Is(err, errThrottled):
-			message(w, 503, "rate_limited")
-		case ctx.Err() != nil:
-			message(w, 504, "timeout")
-		default:
-			message(w, 502, "upstream_unavailable")
-		}
+		refresh(w, r, func(ctx context.Context) (any, error) {
+			return p.collect(ctx, key, mode == "clips", r.Header.Get("X-RiverScope-Sync") != "1")
+		})
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

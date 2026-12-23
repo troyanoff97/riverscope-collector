@@ -34,6 +34,7 @@ func ragRoutes() map[string]*ragRoute {
 		"/v1/ask":     {method: "POST", client: post, slots: make(chan struct{}, 3), perMinute: 30},
 		"/v1/refresh": {method: "POST", client: post, slots: make(chan struct{}, 1), perMinute: 1},
 		"/v1/index":   {method: "GET", client: upstreamClient(), slots: make(chan struct{}, 12), perMinute: 240},
+		"/v1/radio":   {method: "GET", client: upstreamClient(), slots: make(chan struct{}, 12), perMinute: 240},
 	}
 }
 

@@ -97,7 +97,7 @@ A synthetic response illustrates the shape of a card.
 
 Public modes are `streams`, `search` and `atom`. Only positive live signals set `live: true`. Atom lists uploads and has no reliable live status. When a provider flags mature material, the item additionally includes `mature: true`. Missing labels do not certify suitability. Keep age and region restrictions in place and direct viewers to the original platform.
 
-Optional fields support temporary local search in the [Python engine](https://github.com/troyanoff97/riverscope-engine). The engine can index the metadata by provider and return evidence with a link to the original channel or video. No video, audio or chat is downloaded.
+Optional fields support temporary local search in the [Python engine](https://github.com/troyanoff97/riverscope-engine). The engine can index the metadata by provider and return evidence with a link to the original channel or video. RiverScope downloads no video, audio or chat from YouTube or KICK.
 
 | Source | Optional fields |
 | --- | --- |
@@ -136,6 +136,15 @@ RIVERSCOPE_LOOPBACK=1 RIVERSCOPE_ENABLE_TWITCH=1 ./collector serve
 ```
 
 This binds to `127.0.0.1` and adds Twitch to `/v1/status`. The local client caches streams for 90 seconds and recent clips (`&mode=clips`) for ten minutes. See [Twitch registration](https://dev.twitch.tv/docs/authentication/register-app/), [Helix limits](https://dev.twitch.tv/docs/api/guide/) and [developer agreement](https://legal.twitch.com/en/legal/developer-agreement/).
+
+## Live speech
+
+The [live transcript](https://troyanoff97.github.io/riverscope-engine/#speech/live) follows the synthetic English voice of [NOAA Weather Radio](https://www.weather.gov/nwr/). The hosted worker reads the direct [Bemidji WX radio feed](https://bemidjiwx.org/) and transcribes it locally with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and the SHA-256-pinned English Zipformer 20M int8 model. Audio is not archived. Free instances can sleep, leaving gaps in the transcript.
+
+- [GET /v1/radio](https://riverscope-collector.onrender.com/v1/radio) returns the current station, worker status, recent segments and optional YouTube verification. To ask about a passage, send `POST /v1/ask` with `{"domain":"radio","station":"WWG98","question":"What was said most recently?"}`. Use the station returned by the endpoint.
+- [GET /v1/radio/youtube](https://riverscope-collector.onrender.com/v1/radio/youtube) requires `YOUTUBE_API_KEY`. One `videos.list` call checks three known [simulcasts](https://bemidjiwx.org/youtube-livestreams.php) for WWG98, WWF83 and WXM99. Only verified live broadcasts appear. Results expire after three minutes, failures back off for at least one minute. Update the fixed video IDs in [radio.go](cmd/collector/radio.go) when the broadcaster replaces them.
+
+UTC timestamps approximate radio reception and can differ from YouTube playback. Automatic transcripts may contain errors. Use the [National Weather Service](https://www.weather.gov/) for forecasts and alerts.
 
 ## Hosted answers and scheduled indexing
 
