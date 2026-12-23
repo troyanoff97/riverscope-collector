@@ -27,5 +27,7 @@ jobs:
         run: |
           docker build -t riverscope-collector .
           docker run -d --name collector -p 127.0.0.1:8080:8080 riverscope-collector
-          trap 'docker rm -f collector' EXIT
-          curl --retry 6 --retry-connrefused --retry-delay 1 --fail --silent --show-error http://127.0.0.1:8080/healthz | grep -q '"status":"ok"'
+          trap 'docker logs collector; docker rm -f collector' EXIT
+          curl -fsS --retry 12 --retry-all-errors --retry-delay 2 --max-time 5 \
+            -o "$RUNNER_TEMP/health.json" http://127.0.0.1:8080/healthz
+          grep -q '"status":"ok"' "$RUNNER_TEMP/health.json"
