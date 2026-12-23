@@ -101,7 +101,7 @@ func TestYouTubeDiscoveryBudget(t *testing.T) {
 			return youtubeAtomFixture(channels["cs2"]), nil
 		case "/youtube/v3/search":
 			searches++
-			if r.URL.Query().Get("safeSearch") != "strict" || r.URL.Query().Get("q") != "CS2" {
+			if r.URL.Query().Get("safeSearch") != "moderate" || r.URL.Query().Get("q") != "CS2" {
 				t.Fatal("expected a topic-specific search")
 			}
 			return response(200, `{"items":[]}`), nil
@@ -168,6 +168,8 @@ func TestYouTubeLimitsAndFailedAtom(t *testing.T) {
 		liveIDs = append(liveIDs, live)
 		videos = append(videos, youtubeVideoFixture(upload, "none", ""), youtubeVideoFixture(live, "live", `"actualStartTime":"2024-01-01T00:00:00Z"`))
 	}
+	// The second live stream carries an age restriction outside the casino category.
+	videos[3] = strings.Replace(videos[3], `{`, `{"contentDetails":{"contentRating":{"ytRating":"ytAgeRestricted"}},`, 1)
 	failed := false
 	p := newProvider("youtube", "", "fixture", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
@@ -177,6 +179,9 @@ func TestYouTubeLimitsAndFailedAtom(t *testing.T) {
 			}
 			return youtubeAtomFixture(channels["poker"], uploads...), nil
 		case "/youtube/v3/videos":
+			if !strings.Contains(r.URL.Query().Get("part"), "contentDetails") {
+				t.Fatal("missing age rating request")
+			}
 			return response(200, `{"items":[`+strings.Join(videos, ",")+`]}`), nil
 		default:
 			t.Fatal("unexpected search request")
@@ -185,7 +190,7 @@ func TestYouTubeLimitsAndFailedAtom(t *testing.T) {
 	})})
 	p.discoveries["poker"] = discovery{at: time.Now(), ids: liveIDs}
 	rows, mode, _, err := p.youtubeFeed(t.Context(), "poker", false)
-	if err != nil || mode != "search" || len(rows) != 24 || !rows[8].Live || rows[9].Live || rows[0].Mature {
+	if err != nil || mode != "search" || len(rows) != 24 || !rows[8].Live || rows[9].Live || rows[0].Mature || !rows[1].Mature {
 		t.Fatal(mode, len(rows), err)
 	}
 	failed = true

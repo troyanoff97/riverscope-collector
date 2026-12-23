@@ -55,14 +55,9 @@ func (p *provider) youtubeIDs(ctx context.Context, key string, allowDiscovery bo
 		return nil, errThrottled
 	}
 	p.used++
-	safety := "strict"
-	if key == "casino" {
-		// This category is age gated both at display and retrieval time.
-		safety = "moderate"
-	}
 	q := url.Values{
 		"part": {"snippet"}, "type": {"video"}, "eventType": {"live"}, "q": {topics[key].youtube},
-		"maxResults": {"24"}, "safeSearch": {safety}, "order": {"viewCount"}, "fields": {"items(id/videoId)"},
+		"maxResults": {"24"}, "safeSearch": {"moderate"}, "order": {"viewCount"}, "fields": {"items(id/videoId)"},
 	}
 	var res struct {
 		Items []struct{ ID struct{ VideoID string } }
@@ -140,12 +135,13 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, m
 	if len(ids) == 0 {
 		return []item{}, nil
 	}
-	q := url.Values{"part": {"snippet,status,liveStreamingDetails"}, "id": {strings.Join(ids, ",")}}
+	q := url.Values{"part": {"snippet,status,contentDetails,liveStreamingDetails"}, "id": {strings.Join(ids, ",")}}
 	var res struct {
 		Items []struct {
-			ID      string
-			Status  struct{ PrivacyStatus string }
-			Snippet struct {
+			ID             string
+			Status         struct{ PrivacyStatus string }
+			ContentDetails struct{ ContentRating struct{ YTRating string } }
+			Snippet        struct {
 				Title, ChannelTitle, Description, PublishedAt, LiveBroadcastContent, DefaultAudioLanguage string
 				Thumbnails                                                                                struct{ Medium struct{ URL string } }
 			}
@@ -167,7 +163,8 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, m
 			continue
 		}
 		v := item{
-			URL: youtubeWatch + row.ID, Title: s.Title, Channel: s.ChannelTitle, Mature: mature,
+			URL: youtubeWatch + row.ID, Title: s.Title, Channel: s.ChannelTitle,
+			Mature:      mature || row.ContentDetails.ContentRating.YTRating == "ytAgeRestricted",
 			Description: descriptionExcerpt(s.Description), Thumbnail: imageURL(s.Thumbnails.Medium.URL),
 			PublishedAt: utcTimestamp(s.PublishedAt),
 		}
