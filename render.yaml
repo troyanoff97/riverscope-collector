@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: riverscope-collector
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: ALLOWED_ORIGIN
+        value: https://troyanoff97.github.io

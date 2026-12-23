@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.DS_Store
+/collector
+/*.test
+*.part
+*.part.json
+*.tmp
+/data/
+/coverage.out
+youtube-poker.json
+youtube-cs2.json

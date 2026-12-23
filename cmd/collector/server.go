@@ -1,0 +1,247 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+	_ "time/tzdata"
+)
+
+type provider struct {
+	name, id, secret     string
+	client               *http.Client
+	gate                 chan struct{}
+	cache                map[string]feed
+	expiry, blockedUntil time.Time
+	token                string
+	failures             int
+	pacific              *time.Location
+	used                 int
+	day                  string
+}
+
+func newProvider(name, id, secret string, c *http.Client) *provider {
+	loc, _ := time.LoadLocation("America/Los_Angeles")
+	return &provider{name: name, id: id, secret: secret, client: c, gate: make(chan struct{}, 1), cache: make(map[string]feed), pacific: loc}
+}
+
+var errMissingKeys = errors.New("not_configured")
+
+// One in-flight refresh per provider. Waiting callers reuse its result.
+// Only fixed topic/mode combinations can reach this cache.
+func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, error) {
+	select {
+	case p.gate <- struct{}{}:
+	case <-ctx.Done():
+		return feed{}, ctx.Err()
+	}
+	defer func() { <-p.gate }()
+	t := topics[key]
+	ttl := 90 * time.Second
+	mode := "streams"
+	atom := p.name == "youtube" && p.secret == ""
+	switch {
+	case atom:
+		if channels[key] == "" {
+			return feed{}, errMissingKeys
+		}
+		ttl = 15 * time.Minute
+		mode = "atom"
+	case p.name == "youtube":
+		ttl = time.Hour
+		mode = "search"
+	case p.id == "" || p.secret == "":
+		return feed{}, errMissingKeys
+	case clips:
+		ttl = 10 * time.Minute
+		mode = "clips"
+	}
+	slot := mode + "/" + key
+	if existing, ok := p.cache[slot]; ok && time.Since(existing.FetchedAt) < ttl {
+		return existing, nil
+	}
+	delete(p.cache, slot)
+	if time.Now().Before(p.blockedUntil) {
+		return feed{}, errThrottled
+	}
+	var items []item
+	var err error
+	if atom {
+		items, err = p.channelFeed(ctx, channels[key])
+	} else {
+		items, err = p.query(ctx, t, clips)
+	}
+	if err != nil {
+		if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return feed{}, ctx.Err()
+		}
+		p.failures = min(p.failures+1, 7)
+		delay := 5 * time.Second << (p.failures - 1)
+		var failure httpFailure
+		if errors.As(err, &failure) {
+			delay = max(delay, failure.retryAfter)
+			if failure.status == 401 {
+				p.token = ""
+			}
+			if failure.status == 429 {
+				err = errThrottled
+			}
+		}
+		p.blockedUntil = time.Now().Add(delay)
+		slog.Warn("refresh failed", "source", p.name, "mode", mode, "topic", key, "error", err, "retry_in", delay.String())
+		return feed{}, err
+	}
+	p.failures = 0
+	stamp := time.Now().UTC()
+	current := feed{Mode: mode, Source: p.name, Items: items, FetchedAt: stamp}
+	p.cache[slot] = current
+	// Expire even when a visitor never returns.
+	time.AfterFunc(ttl, func() {
+		p.gate <- struct{}{}
+		if p.cache[slot].FetchedAt == stamp {
+			delete(p.cache, slot)
+		}
+		<-p.gate
+	})
+	slog.Info("refresh complete", "source", p.name, "mode", mode, "topic", key, "items", len(items))
+	return current, nil
+}
+
+func allowedOrigin(origin, extra string) bool {
+	if origin == "" || origin == "https://troyanoff97.github.io" || origin == extra {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func message(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, map[string]string{"error": code})
+}
+
+func handler(providers map[string]*provider, extra string) http.Handler {
+	slots := make(chan struct{}, 128)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /v1/live/{source}", func(w http.ResponseWriter, r *http.Request) {
+		p := providers[r.PathValue("source")]
+		if p == nil {
+			message(w, 404, "unknown_source")
+			return
+		}
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		key, mode := q.Get("topic"), q.Get("mode")
+		_, ok := topics[key]
+		if err != nil || !ok || len(q["topic"]) != 1 || len(q["mode"]) > 1 || (mode != "" && (mode != "clips" || p.name != "twitch")) {
+			message(w, 400, "invalid_query")
+			return
+		}
+		for k := range q {
+			if k != "topic" && k != "mode" {
+				message(w, 400, "invalid_query")
+				return
+			}
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			message(w, 503, "busy")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		result, err := p.snapshot(ctx, key, mode == "clips")
+		switch {
+		case err == nil:
+			writeJSON(w, 200, result)
+		case errors.Is(err, errMissingKeys):
+			message(w, 503, "not_configured")
+		case errors.Is(err, errThrottled):
+			message(w, 503, "rate_limited")
+		case ctx.Err() != nil:
+			message(w, 504, "timeout")
+		default:
+			message(w, 502, "upstream_unavailable")
+		}
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Vary", "Origin")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if !allowedOrigin(origin, extra) {
+				message(w, 403, "origin_denied")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(204)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET, OPTIONS")
+			message(w, 405, "method_not_allowed")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func upstreamClient() *http.Client {
+	return &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func serve(ctx context.Context) error {
+	c := upstreamClient()
+	providers := map[string]*provider{}
+	for _, name := range []string{"twitch", "youtube", "kick"} {
+		prefix := strings.ToUpper(name)
+		id, key := os.Getenv(prefix+"_CLIENT_ID"), os.Getenv(prefix+"_CLIENT_SECRET")
+		if name == "youtube" {
+			key = os.Getenv("YOUTUBE_API_KEY")
+		}
+		providers[name] = newProvider(name, id, key, c)
+	}
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return errors.New("invalid PORT")
+	}
+	server := &http.Server{Addr: ":" + port, Handler: handler(providers, os.Getenv("ALLOWED_ORIGIN")), ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10}
+	done := make(chan error, 1)
+	go func() { done <- server.ListenAndServe() }()
+	slog.Info("listening", "port", port)
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		stop, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		return server.Shutdown(stop)
+	}
+}

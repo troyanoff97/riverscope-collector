@@ -1,0 +1,230 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func response(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
+}
+
+func request(h http.Handler, path, origin string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	if origin != "" {
+		r.Header.Set("Origin", origin)
+	}
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestHTTPContract(t *testing.T) {
+	providers := map[string]*provider{}
+	for _, s := range []string{"twitch", "youtube", "kick"} {
+		providers[s] = newProvider(s, "", "", nil)
+	}
+	h := handler(providers, "")
+	for _, tc := range []struct {
+		path   string
+		status int
+		code   string
+	}{
+		{"/healthz", 200, "ok"},
+		{"/v1/live/x?topic=poker", 404, "unknown_source"},
+		{"/v1/live/twitch", 400, "invalid_query"},
+		{"/v1/live/twitch?topic=cards", 400, "invalid_query"},
+		{"/v1/live/twitch?topic=poker&topic=casino", 400, "invalid_query"},
+		{"/v1/live/kick?topic=cs2&mode=clips", 400, "invalid_query"},
+		{"/v1/live/youtube?topic=cs2&url=https://invalid.test", 400, "invalid_query"},
+		{"/v1/live/twitter?topic=poker", 404, "unknown_source"},
+		{"/v1/live/twitch?topic=poker", 503, "not_configured"},
+		{"/v1/live/kick?topic=cs2", 503, "not_configured"},
+		{"/v1/live/youtube?topic=casino", 503, "not_configured"},
+	} {
+		w := request(h, tc.path, "https://troyanoff97.github.io")
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) || w.Header().Get("Access-Control-Allow-Origin") != "https://troyanoff97.github.io" || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: %d %s", tc.path, w.Code, w.Body.String())
+		}
+	}
+	for _, origin := range []string{"https://localhost:8080", "http://127.0.0.1:3000", "http://[::1]:3000"} {
+		if w := request(h, "/healthz", origin); w.Code != 200 || w.Header().Get("Access-Control-Allow-Origin") != origin {
+			t.Error(origin)
+		}
+	}
+	for _, origin := range []string{"null", "http://localhost.invalid", "https://troyanoff97.github.io.attacker.com", "http://localhost@invalid.test", "file://localhost"} {
+		if w := request(h, "/healthz", origin); w.Code != 403 || w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Error(origin)
+		}
+	}
+	for method, status := range map[string]int{"OPTIONS": 204, "POST": 405} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, "/healthz", nil))
+		if w.Code != status {
+			t.Error(method, w.Code)
+		}
+	}
+}
+
+func TestProviders(t *testing.T) {
+	var tokens, pages atomic.Int32
+	c := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query()
+		if r.URL.Path == "/oauth2/token" || r.URL.Path == "/oauth/token" {
+			tokens.Add(1)
+			if r.Method != "POST" || r.FormValue("client_secret") != "private" || r.FormValue("grant_type") != "client_credentials" {
+				t.Error("bad app authentication")
+			}
+			return response(200, `{"access_token":"test","expires_in":3600}`), nil
+		}
+		if r.Header.Get("Authorization") != "Bearer test" || (r.URL.Host == "api.twitch.tv" && r.Header.Get("Client-Id") != "client") {
+			t.Error("missing authorization")
+		}
+		switch r.URL.Path {
+		case "/helix/games":
+			return response(200, `{"data":[{"id":"22","name":"Poker"}]}`), nil
+		case "/public/v2/categories":
+			if q.Get("name") != "Counter-Strike 2" {
+				t.Error("category")
+			}
+			return response(200, `{"data":[{"id":300,"name":"Counter-Strike 2"}]}`), nil
+		case "/helix/streams":
+			pages.Add(1)
+			if q.Get("game_id") != "22" {
+				t.Error("wrong game")
+			}
+			if q.Get("after") == "cursor" {
+				return response(200, `{"data":[{"user_login":"one","user_name":"One"},{"user_login":"two","user_name":"Two"}]}`), nil
+			}
+			return response(200, `{"data":[{"user_login":"one","user_name":"One","title":"Live","thumbnail_url":"https://static-cdn.jtvnw.net/{width}x{height}"}],"pagination":{"cursor":"cursor"}}`), nil
+		case "/helix/clips":
+			if q.Get("started_at") == "" {
+				t.Error("missing time window")
+			}
+			return response(200, `{"data":[{"id":"sample","broadcaster_name":"One","title":"Great hand"}]}`), nil
+		case "/public/v2/livestreams":
+			if q.Get("category_id") != "300" {
+				t.Error("wrong category")
+			}
+			return response(200, `{"data":[{"channel":{"slug":"some-channel"},"broadcaster_user":{"username":"Player"},"title":"Playing","thumbnail":"http://evil.invalid/tracker","has_mature_content":true}]}`), nil
+		}
+		return nil, errors.New("unexpected request")
+	})}
+	p := newProvider("twitch", "client", "private", c)
+	k := newProvider("kick", "client", "private", c)
+	h := handler(map[string]*provider{"twitch": p, "kick": k}, "")
+	var wg sync.WaitGroup
+	for range 24 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := request(h, "/v1/live/twitch?topic=poker", "")
+			var result feed
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Items) != 2 || result.Items[0].Thumbnail != "https://static-cdn.jtvnw.net/640x360" || !result.Items[1].Live || result.FetchedAt.IsZero() {
+				t.Error(w.Code, w.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	clips, err := p.snapshot(t.Context(), "poker", true)
+	if err != nil || len(clips.Items) != 1 || clips.Items[0].Live || clips.Items[0].URL != "https://clips.twitch.tv/sample" {
+		t.Error(clips, err)
+	}
+	rows, err := k.snapshot(t.Context(), "cs2", false)
+	if err != nil || len(rows.Items) != 1 || rows.Items[0].URL != "https://kick.com/some-channel" || !rows.Items[0].Mature || rows.Items[0].Thumbnail != "" {
+		t.Error(rows, err)
+	}
+	if tokens.Load() != 2 || pages.Load() != 2 {
+		t.Fatal("duplicate page or token fetch", tokens.Load(), pages.Load())
+	}
+}
+
+func TestBackoffAndSecrets(t *testing.T) {
+	old := slog.Default()
+	var logs bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	var calls int
+	bad := newProvider("twitch", "client", "private", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		res := response(429, "private")
+		res.Header.Set("Retry-After", "60")
+		return res, nil
+	})})
+	ok := newProvider("youtube", "", "private", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("X-Goog-Api-Key") != "private" || strings.Contains(r.URL.String(), "private") {
+			t.Error("API key must use the header")
+		}
+		return response(200, `{"items":[{"id":{"videoId":"abcdefghijk"},"snippet":{"title":"Live","channelTitle":"Player","liveBroadcastContent":"live","thumbnails":{"medium":{"url":"https://i.ytimg.com/foo.jpg"}}}}]}`), nil
+	})})
+	h := handler(map[string]*provider{"twitch": bad, "youtube": ok}, "")
+	for range 2 {
+		w := request(h, "/v1/live/twitch?topic=poker", "")
+		if w.Code != 503 || !strings.Contains(w.Body.String(), "rate_limited") {
+			t.Error(w.Code, w.Body.String())
+		}
+	}
+	if calls != 1 || time.Until(bad.blockedUntil) < 55*time.Second {
+		t.Error("backoff ignored")
+	}
+	if w := request(h, "/v1/live/youtube?topic=poker", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"live":true`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	ok.used = 90
+	if _, err := ok.snapshot(t.Context(), "cs2", false); !errors.Is(err, errThrottled) {
+		t.Fatal("quota ignored")
+	}
+	bad.blockedUntil = time.Time{}
+	bad.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) { return nil, errors.New("network failure: private") })
+	w := request(h, "/v1/live/twitch?topic=poker", "")
+	if w.Code != 502 || strings.Contains(w.Body.String(), "private") || strings.Contains(logs.String(), "private") {
+		t.Fatal("unsafe failure handling")
+	}
+}
+
+func TestAtomSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	c := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		id := r.URL.Query().Get("channel_id")
+		body := fmt.Sprintf(`<feed xmlns:yt="urn:youtube" xmlns:media="urn:media"><entry><yt:channelId>%s</yt:channelId><yt:videoId>abcdefghijk</yt:videoId><title>A &amp; B</title><author><name>Channel</name></author><media:group><media:thumbnail url="https://i.ytimg.com/a.jpg"/></media:group></entry></feed>`, id)
+		return response(200, body), nil
+	})}
+	if err := exportFeeds(t.Context(), dir, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"poker", "cs2"} {
+		var f feed
+		b, err := os.ReadFile(filepath.Join(dir, "youtube-"+key+".json"))
+		if err != nil || json.Unmarshal(b, &f) != nil || f.Source != "youtube" || len(f.Items) != 1 || f.Items[0].Title != "A & B" || f.Items[0].Live || f.Items[0].Thumbnail != "https://i.ytimg.com/a.jpg" {
+			t.Error(string(b), err)
+		}
+	}
+	p := newProvider("youtube", "", "", c)
+	result, err := p.snapshot(t.Context(), "poker", false)
+	if err != nil || result.Mode != "atom" {
+		t.Error(result, err)
+	}
+}
+
+func TestSchemaChange(t *testing.T) {
+	for _, s := range []string{`{"items":[]}`, `{"data":[{"channel":{"slug":"javascript:alert(1)"}}]}`, "<html>"} {
+		p := newProvider("kick", "", "", &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { return response(200, s), nil })})
+		if _, _, err := p.kickPage(context.Background(), nil, "1", ""); !errors.Is(err, errSchema) {
+			t.Errorf("%s: %v", s, err)
+		}
+	}
+}

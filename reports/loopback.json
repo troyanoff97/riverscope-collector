@@ -1,0 +1,24 @@
+{
+  "achieved_rps": 5000.028760665435,
+  "arch": "arm64",
+  "duration_s": 19.999884958,
+  "errors": 0,
+  "go": "go1.27.4",
+  "logical_cpus": 8,
+  "os": "darwin",
+  "p95_ms": 0.170875,
+  "records_per_response": 12,
+  "recovery": {
+    "attempts": 3,
+    "resumed_bytes": 262144,
+    "bytes": 1048576,
+    "sha256_verified": true,
+    "duration_s": 3.010890375
+  },
+  "requests": 100000,
+  "response_bytes": 2254,
+  "scenario": "Loopback HTTP/1.1, synthetic KICK v2 page, no cache or external calls",
+  "started_at": "2026-12-23T11:00:11.326876Z",
+  "target_rps": 5000,
+  "workers": 32
+}
