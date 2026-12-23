@@ -143,7 +143,14 @@ func (p *provider) collect(ctx context.Context, key string, clips, allowDiscover
 		}
 	}
 	current := feed{Mode: mode, Source: p.name, Items: items, FetchedAt: stamp, Fallback: fallback, channelOnly: p.name == "youtube" && !atom && !allowDiscovery}
+	p.cacheFeed(slot, current, ttl)
+	slog.Info("refresh complete", "source", p.name, "mode", mode, "topic", key, "items", len(items))
+	return current, nil
+}
+
+func (p *provider) cacheFeed(slot string, current feed, ttl time.Duration) {
 	p.cache[slot] = current
+	stamp := current.FetchedAt
 	// Expire even when a visitor never returns.
 	time.AfterFunc(ttl, func() {
 		p.gate <- struct{}{}
@@ -152,8 +159,6 @@ func (p *provider) collect(ctx context.Context, key string, clips, allowDiscover
 		}
 		<-p.gate
 	})
-	slog.Info("refresh complete", "source", p.name, "mode", mode, "topic", key, "items", len(items))
-	return current, nil
 }
 
 func allowedOrigin(origin, extra string) bool {
@@ -219,6 +224,17 @@ func handler(providers map[string]*provider, extra string) http.Handler {
 		}
 		refresh(w, r, func(ctx context.Context) (any, error) {
 			return providers["youtube"].radioLive(ctx)
+		})
+	})
+	mux.HandleFunc("GET /v1/radio/candidates", func(w http.ResponseWriter, r *http.Request) {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		key := q.Get("topic")
+		if err != nil || len(q) != 1 || len(q["topic"]) != 1 || (key != "poker" && key != "casino") {
+			message(w, 400, "invalid_query")
+			return
+		}
+		refresh(w, r, func(ctx context.Context) (any, error) {
+			return providers["youtube"].candidates(ctx, key)
 		})
 	})
 	mux.HandleFunc("GET /v1/live/{source}", func(w http.ResponseWriter, r *http.Request) {

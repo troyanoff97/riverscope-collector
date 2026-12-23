@@ -86,3 +86,85 @@ func TestRadioRejectUnverified(t *testing.T) {
 		}
 	}
 }
+
+func TestRadioCandidates(t *testing.T) {
+	const route = "/v1/radio/candidates?topic="
+	const slot = "creativeCommon/poker"
+	const start = `"actualStartTime":"2024-01-01T00:00:00Z"`
+	licensed := func(id string) string {
+		return strings.Replace(youtubeVideoFixture(id, "live", start), `"public"`, `"public","license":"creativeCommon"`, 1)
+	}
+	searches, checks := 0, 0
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query()
+		if r.Header.Get("X-Goog-Api-Key") != "secret" || strings.Contains(r.URL.String(), "secret") {
+			t.Fatal("unsafe API key handling")
+		}
+		switch r.URL.Path {
+		case "/youtube/v3/search":
+			searches++
+			if q.Get("type") != "video" || q.Get("eventType") != "live" || q.Get("videoLicense") != "creativeCommon" || q.Get("q") != "poker" {
+				t.Fatal("wrong search filter")
+			}
+			return response(200, `{"items":[{"id":{"videoId":"approved"}},{"id":{"videoId":"standard"}},{"id":{"videoId":"missing"}},{"id":{"videoId":"replay"}},{"id":{"videoId":"ended"}}]}`), nil
+		case "/youtube/v3/videos":
+			checks++
+			if q.Get("id") != "approved,standard,missing,replay,ended" {
+				t.Fatal("mixed discovery caches")
+			}
+			if checks > 1 {
+				return response(503, "secret"), nil
+			}
+			rows := []string{
+				strings.Replace(licensed("approved"), `"snippet":`, `"contentDetails":{"contentRating":{"ytRating":"ytAgeRestricted"}},"snippet":`, 1),
+				strings.Replace(licensed("standard"), "creativeCommon", "youtube", 1),
+				youtubeVideoFixture("missing", "live", start),
+				strings.Replace(licensed("replay"), "Casino Video", "Poker rerun", 1),
+				strings.Replace(licensed("ended"), start, start+`,"actualEndTime":"2024-01-02T00:00:00Z"`, 1),
+			}
+			return response(200, `{"items":[`+strings.Join(rows, ",")+`]}`), nil
+		default:
+			t.Fatal("unexpected channel fallback")
+			return nil, nil
+		}
+	})}
+	p := newProvider("youtube", "", "secret", client)
+	p.discoveries["poker"] = discovery{time.Now(), []string{"ordinary"}}
+	h := handler(map[string]*provider{"youtube": p}, "")
+	for _, invalid := range []string{"", "cs2", "poker&topic=casino", "casino&url=test", "casino%ZZ"} {
+		if request(h, route+invalid, "").Code != 400 {
+			t.Fatal("accepted invalid topic", invalid)
+		}
+	}
+	for range 2 {
+		w := request(h, route+"poker", "")
+		var data feed
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Mode != creativeCommon || len(data.Items) != 1 || data.Items[0].URL != youtubeWatch+"approved" || !data.Items[0].Mature || !data.Items[0].Live {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	if searches != 1 || checks != 1 || p.used != 1 || p.discoveries["poker"].ids[0] != "ordinary" {
+		t.Fatal("unexpected discovery or status cache")
+	}
+	p.discoveries[slot] = discovery{time.Now().Add(-5 * time.Hour), p.discoveries[slot].ids}
+	delete(p.cache, slot)
+	for _, code := range []int{502, 503} {
+		w := request(h, route+"poker", "")
+		if w.Code != code || strings.Contains(w.Body.String(), "approved") || strings.Contains(w.Body.String(), "secret") {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	if searches != 1 || checks != 2 || time.Until(p.retryTopic[slot]) < 4*time.Minute {
+		t.Fatal("missing backoff or early discovery")
+	}
+	p.used = 90
+	if request(h, route+"casino", "").Code != 503 || searches != 1 {
+		t.Fatal("bypassed shared search quota")
+	}
+	if time.Until(p.retryTopic["creativeCommon/casino"]) < 5*time.Hour {
+		t.Fatal("search quota backoff missing")
+	}
+	if request(handler(nil, ""), route+"poker", "").Code != 503 {
+		t.Fatal("expected missing credentials")
+	}
+}

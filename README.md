@@ -146,6 +146,14 @@ The [live transcript](https://troyanoff97.github.io/riverscope-engine/#speech/li
 
 UTC timestamps approximate radio reception and can differ from YouTube playback. Automatic transcripts may contain errors. Use the [National Weather Service](https://www.weather.gov/) for forecasts and alerts.
 
+### WPT commentary
+
+[Ask about the poker hand](https://troyanoff97.github.io/riverscope-engine/#speech/wpt) in an archived WPT Rolling Thunder broadcast excerpt. The [engine](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/speech.md) transcribes the licensed Wikimedia copy, indexes the English speech and Russian translation, and cites the original YouTube video. Questions use `domain=speech`, `recording=wpt` and `mature=true`. The live catalog remains separate.
+
+### Finding licensed broadcasts
+
+`GET /v1/radio/candidates?topic=poker` also accepts `casino`. This metadata feed is for manual review. It uses the shared YouTube search budget and [filters live videos by license](https://developers.google.com/youtube/data/reference/rest/v3/search/list#videoLicense). The collector caches IDs separately for six hours and rechecks live status and [`status.license`](https://developers.google.com/youtube/data/reference/rest/v3/videos#status.license) every five minutes on demand. Failed requests also observe those intervals. Results use `mode=creativeCommon`, preserve age labels and may be empty. A CC BY label alone does not authorize downloading audio from YouTube. Check the rights holder and obtain a separate authorized source before transcription.
+
 ## Hosted answers and scheduled indexing
 
 In the hosted image Go is the only public listener. FastAPI builds short-lived SQLite FTS5 indexes from six feeds and retrieves up to three passages. Qwen writes a constrained answer with citations in Russian or English. The [engine](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/stream-rag.md) checks every reference against retrieved evidence. Neither the question nor feed metadata is sent to a separate AI provider. The model receives no provider credentials.

@@ -15,8 +15,10 @@ import (
 )
 
 const youtubeWatch = "https://www.youtube.com/watch?v="
+const creativeCommon = "creativeCommon"
+const candidateDiscoveryTTL = 6 * time.Hour
 
-// Only candidates survive for an hour. A video's live status must be rechecked.
+// Only IDs survive discovery. A video's live status and license must be rechecked.
 type discovery struct {
 	at  time.Time
 	ids []string
@@ -42,8 +44,12 @@ func youtubeFailure(resp *http.Response) error {
 	return httpFailure{resp.StatusCode, retryDelay(resp.Header)}
 }
 
-func (p *provider) youtubeIDs(ctx context.Context, key string, allowDiscovery bool) ([]string, error) {
-	if cached, ok := p.discoveries[key]; ok && time.Since(cached.at) < time.Hour {
+func (p *provider) youtubeIDs(ctx context.Context, key, license string, allowDiscovery bool) ([]string, error) {
+	slot, ttl := key, time.Hour
+	if license != "" {
+		slot, ttl = license+"/"+key, candidateDiscoveryTTL
+	}
+	if cached, ok := p.discoveries[slot]; ok && time.Since(cached.at) < ttl {
 		return cached.ids, nil
 	}
 	if !allowDiscovery {
@@ -59,6 +65,9 @@ func (p *provider) youtubeIDs(ctx context.Context, key string, allowDiscovery bo
 	q := url.Values{
 		"part": {"snippet"}, "type": {"video"}, "eventType": {"live"}, "q": {topics[key].youtube},
 		"maxResults": {"24"}, "safeSearch": {"moderate"}, "order": {"viewCount"}, "fields": {"items(id/videoId)"},
+	}
+	if license != "" {
+		q.Set("videoLicense", license)
 	}
 	var res struct {
 		Items []struct{ ID struct{ VideoID string } }
@@ -78,7 +87,7 @@ func (p *provider) youtubeIDs(ctx context.Context, key string, allowDiscovery bo
 		ids = append(ids, row.ID.VideoID)
 	}
 	slog.Info("YouTube discovery", "topic", key, "candidates", len(ids), "searches_today", p.used)
-	p.discoveries[key] = discovery{time.Now(), ids}
+	p.discoveries[slot] = discovery{time.Now(), ids}
 	return ids, nil
 }
 
@@ -101,9 +110,9 @@ func (p *provider) youtubeFeed(ctx context.Context, key string, allowDiscovery b
 		return atom, "atom", "", atomErr
 	}
 
-	ids, err := p.youtubeIDs(ctx, key, allowDiscovery)
+	ids, err := p.youtubeIDs(ctx, key, "", allowDiscovery)
 	if err == nil {
-		items, err = p.youtubeVideos(ctx, ids, channel, key)
+		items, err = p.youtubeVideos(ctx, ids, channel, key, "")
 	}
 	if err == nil {
 		if len(items) == 0 && atomErr != nil {
@@ -144,7 +153,7 @@ func relevantLive(key string, v item, curated bool) bool {
 
 // One videos.list call covers at most 24 search IDs and 15 channel uploads.
 // Keep channel order even when YouTube returns the details out of order.
-func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, key string) ([]item, error) {
+func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, key, license string) ([]item, error) {
 	ids := channel
 	for _, id := range found {
 		if !slices.Contains(ids, id) {
@@ -158,7 +167,7 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, k
 	var res struct {
 		Items []struct {
 			ID             string
-			Status         struct{ PrivacyStatus string }
+			Status         struct{ PrivacyStatus, License string }
 			ContentDetails struct{ ContentRating struct{ YTRating string } }
 			Snippet        struct {
 				Title, ChannelTitle, Description, PublishedAt, LiveBroadcastContent, DefaultAudioLanguage string
@@ -179,6 +188,9 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, k
 	for _, row := range res.Items {
 		s, d := row.Snippet, row.LiveStreamingDetails
 		if !slices.Contains(ids, row.ID) || row.Status.PrivacyStatus != "public" || s.Title == "" || s.ChannelTitle == "" {
+			continue
+		}
+		if license != "" && row.Status.License != license {
 			continue
 		}
 		v := item{
