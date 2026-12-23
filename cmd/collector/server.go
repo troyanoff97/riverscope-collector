@@ -74,7 +74,9 @@ func (p *provider) collect(ctx context.Context, key string, clips, allowDiscover
 		mode = "clips"
 	}
 	slot := mode + "/" + key
-	if existing, ok := p.cache[slot]; ok && time.Since(existing.FetchedAt) < ttl && !(allowDiscovery && existing.channelOnly) {
+	// An hourly search must not be hidden by a more recent verification of old IDs.
+	discover := p.name == "youtube" && !atom && time.Since(p.discoveries[key].at) >= time.Hour
+	if existing, ok := p.cache[slot]; ok && time.Since(existing.FetchedAt) < ttl && !(allowDiscovery && (discover || existing.DiscoveryPending) && existing.Mode == "search") {
 		return existing, nil
 	}
 	delete(p.cache, slot)
@@ -142,7 +144,7 @@ func (p *provider) collect(ctx context.Context, key string, clips, allowDiscover
 			items[i].Mature = true
 		}
 	}
-	current := feed{Mode: mode, Source: p.name, Items: items, FetchedAt: stamp, Fallback: fallback, channelOnly: p.name == "youtube" && !atom && !allowDiscovery}
+	current := feed{Mode: mode, Source: p.name, Items: items, FetchedAt: stamp, Fallback: fallback, DiscoveryPending: discover && !allowDiscovery}
 	p.cacheFeed(slot, current, ttl)
 	slog.Info("refresh complete", "source", p.name, "mode", mode, "topic", key, "items", len(items))
 	return current, nil
@@ -234,7 +236,7 @@ func handler(providers map[string]*provider, extra string) http.Handler {
 			return
 		}
 		refresh(w, r, func(ctx context.Context) (any, error) {
-			return providers["youtube"].candidates(ctx, key)
+			return providers["youtube"].candidates(ctx, key, r.Header.Get("X-RiverScope-Sync") != "1")
 		})
 	})
 	mux.HandleFunc("GET /v1/live/{source}", func(w http.ResponseWriter, r *http.Request) {
@@ -333,6 +335,9 @@ func serve(ctx context.Context) error {
 		addr = "127.0.0.1:" + port
 	}
 	providers := serverProviders(upstreamClient(), loopback)
+	if p := providers["youtube"]; os.Getenv("RIVERSCOPE_RAG") == "1" && p.secret != "" {
+		go p.discoverGames(ctx)
+	}
 	server := &http.Server{Addr: addr, Handler: handler(providers, os.Getenv("ALLOWED_ORIGIN")), ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()

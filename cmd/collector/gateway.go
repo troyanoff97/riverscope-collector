@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"regexp"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -31,10 +32,12 @@ func ragRoutes() map[string]*ragRoute {
 	post := upstreamClient()
 	post.Timeout = time.Minute
 	return map[string]*ragRoute{
-		"/v1/ask":     {method: "POST", client: post, slots: make(chan struct{}, 3), perMinute: 30},
-		"/v1/refresh": {method: "POST", client: post, slots: make(chan struct{}, 1), perMinute: 1},
-		"/v1/index":   {method: "GET", client: upstreamClient(), slots: make(chan struct{}, 12), perMinute: 240},
-		"/v1/radio":   {method: "GET", client: upstreamClient(), slots: make(chan struct{}, 12), perMinute: 240},
+		"/v1/ask":          {method: "POST", client: post, slots: make(chan struct{}, 3), perMinute: 30},
+		"/v1/refresh":      {method: "POST", client: post, slots: make(chan struct{}, 1), perMinute: 1},
+		"/v1/index":        {method: "GET", client: upstreamClient(), slots: make(chan struct{}, 12), perMinute: 240},
+		"/v1/radio":        {method: "GET", client: upstreamClient(), slots: make(chan struct{}, 12), perMinute: 240},
+		"/v1/watch":        {method: "GET", client: upstreamClient(), slots: make(chan struct{}, 12), perMinute: 240},
+		"/v1/watch/speech": {method: "POST", client: upstreamClient(), slots: make(chan struct{}, 3), perMinute: 120},
 	}
 }
 
@@ -63,6 +66,9 @@ func jsonObject(data []byte) bool {
 	return len(data) >= 2 && data[0] == '{' && utf8.Valid(data) && json.Valid(data)
 }
 
+// The caller can confirm age, never select an audio endpoint or override a source.
+var watchSpeechBody = regexp.MustCompile(`^\{\s*"mature"\s*:\s*(true|false)\s*\}$`)
+
 func (route *ragRoute) forward(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath() // Matched exactly against the route table.
 	var body []byte
@@ -79,7 +85,9 @@ func (route *ragRoute) forward(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body = bytes.TrimSpace(body)
-		if err != nil || !jsonObject(body) || (path == "/v1/refresh" && len(bytes.TrimSpace(body[1:len(body)-1])) != 0) {
+		if err != nil || !jsonObject(body) ||
+			(path == "/v1/refresh" && len(bytes.TrimSpace(body[1:len(body)-1])) != 0) ||
+			(path == "/v1/watch/speech" && !watchSpeechBody.Match(body)) {
 			message(w, 400, "invalid_body")
 			return
 		}

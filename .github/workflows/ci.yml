@@ -45,6 +45,11 @@ jobs:
           jq -e '.mode == "hosted model · extractive" and .sources[0].start_seconds == 163.25 and (.sources[0].source | endswith("InFMhKlDIxU&t=163s")) and (.sources[0].text | contains("Broadway"))' "$RUNNER_TEMP/wpt.json"
           curl -fsS --max-time 10 -o "$RUNNER_TEMP/radio.json" http://127.0.0.1:8080/v1/radio
           jq -e '.station == "WWG98" and (.status | type == "string") and .status != "offline" and (.segments | type == "array")' "$RUNNER_TEMP/radio.json"
+          curl -fsS --max-time 10 http://127.0.0.1:8080/v1/watch \
+            | jq -e '.active == false and (.feeds | type == "array")'
+          curl -fsS --max-time 10 -H 'Content-Type: application/json' \
+            -d '{"mature":false}' http://127.0.0.1:8080/v1/watch/speech \
+            | jq -e '.stream == null and .segments == []'
           docker exec -i -e LOCAL_LLM_URL=http://127.0.0.1:18081/v1 collector python - <<'PY'
           from riverscope.hosted import Question, answer
           fixture = {"provider": "kick", "channel": "example", "text": "Counter-Strike 2"}

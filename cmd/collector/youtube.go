@@ -142,6 +142,7 @@ var youtubeTopics = map[string]*regexp.Regexp{
 }
 
 var youtubeReplay = regexp.MustCompile(`(?i)re-?run|rebroadcast|повторная трансляция|запись эфира`)
+var youtubePermissionHint = regexp.MustCompile(`(?i)\[RiverScope:|/\.well-known/riverscope\.json|https://[^\s]+(\.rss|\.xml|/feed|/rss)/?(\s|$)`)
 
 func relevantLive(key string, v item, curated bool) bool {
 	if youtubeReplay.MatchString(v.Title) || youtubeReplay.MatchString(v.Description) {
@@ -170,6 +171,7 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, k
 			Status         struct{ PrivacyStatus, License string }
 			ContentDetails struct{ ContentRating struct{ YTRating string } }
 			Snippet        struct {
+				ChannelID                                                                                 string
 				Title, ChannelTitle, Description, PublishedAt, LiveBroadcastContent, DefaultAudioLanguage string
 				Thumbnails                                                                                struct{ Medium struct{ URL string } }
 			}
@@ -202,6 +204,12 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, k
 		if len(s.DefaultAudioLanguage) <= 63 && languageTag.MatchString(s.DefaultAudioLanguage) {
 			v.Language = s.DefaultAudioLanguage
 		}
+		if validID.MatchString(s.ChannelID) {
+			v.ChannelID = s.ChannelID
+		}
+		if row.Status.License == "youtube" || row.Status.License == creativeCommon {
+			v.License = row.Status.License
+		}
 		switch s.LiveBroadcastContent {
 		case "live":
 			reportedLive++
@@ -212,7 +220,7 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, k
 			if !relevantLive(key, v, slices.Contains(channel, row.ID)) {
 				continue
 			}
-			v.Live, v.StartedAt = true, start.UTC().Format(time.RFC3339Nano)
+			v.Live, v.StartedAt, v.BroadcastID = true, start.UTC().Format(time.RFC3339Nano), row.ID
 		case "none":
 			if !slices.Contains(channel, row.ID) || (d.ScheduledStartTime != "" && d.ActualStartTime == "") {
 				continue
@@ -222,16 +230,70 @@ func (p *provider) youtubeVideos(ctx context.Context, found, channel []string, k
 		}
 		verified[row.ID] = v
 	}
-	live, uploads := make([]item, 0, 24), make([]item, 0, 15)
+	live := make([]item, 0, 24)
+	var remaining, uploads []item
 	for _, id := range ids {
 		if v, ok := verified[id]; ok {
 			if !v.Live {
 				uploads = append(uploads, v)
-			} else if len(live) < 9 {
+			} else if key != "radio" && (youtubePermissionHint.MatchString(v.Title) || youtubePermissionHint.MatchString(v.Description)) {
+				// A marker prioritizes permission checks. Only the engine verifies a grant.
 				live = append(live, v)
+			} else {
+				remaining = append(remaining, v)
 			}
 		}
 	}
+	live = append(live, remaining...)
+	live = live[:min(len(live), 24-len(uploads))]
 	slog.Info("YouTube verification", "candidates", len(found), "requested", len(ids), "returned", len(res.Items), "reported_live", reportedLive, "verified_live", len(live), "uploads", len(uploads))
 	return append(live, uploads...), nil
+}
+
+// An awake hosted instance can discover games even if the external scheduler
+// is late. Use the same gate, caches, retry windows and daily limit as the API.
+func (p *provider) discoverGames(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		p.refreshGames(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (p *provider) refreshGames(ctx context.Context) {
+	for _, topic := range []string{"poker", "casino"} {
+		for _, cc := range []bool{false, true} {
+			if ctx.Err() != nil {
+				return
+			}
+			slot, ttl := topic, time.Hour
+			if cc {
+				slot, ttl = creativeCommon+"/"+topic, candidateDiscoveryTTL
+			}
+			if err := p.acquireYouTube(ctx); err != nil {
+				return
+			}
+			due := time.Since(p.discoveries[slot].at) >= ttl
+			<-p.gate
+			if !due {
+				continue
+			}
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+			var err error
+			if cc {
+				_, err = p.candidates(attempt, topic, true)
+			} else {
+				_, err = p.collect(attempt, topic, false, true)
+			}
+			cancel()
+			if err != nil {
+				slog.Warn("game discovery unavailable", "slot", slot, "error", failureLabel(err))
+			}
+		}
+	}
 }

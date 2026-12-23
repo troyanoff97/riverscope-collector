@@ -204,8 +204,8 @@ func TestKickCasinoPagination(t *testing.T) {
 func TestKickStreamMetadata(t *testing.T) {
 	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 		return response(200, `{"data":[
-			{"channel":{"slug":"one"},"broadcaster_user":{"username":"One"},"language_code":"pt-BR","started_at":"2026-01-03T09:15:00-03:00"},
-			{"channel":{"slug":"two"},"broadcaster_user":{"username":"Two"},"language_code":"<bad>","started_at":"unknown"}
+			{"id":"123e4567-e89b-12d3-a456-426614174000","channel":{"slug":"one"},"broadcaster_user":{"id":9007199254740993,"username":"One"},"language_code":"pt-BR","started_at":"2026-01-03T09:15:00-03:00"},
+			{"id":"https://invalid.test","channel":{"slug":"two"},"broadcaster_user":{"id":-3,"username":"Two"},"language_code":"<bad>","started_at":"unknown"}
 		]}`), nil
 	})}
 	p := newProvider("kick", "", "", client)
@@ -214,6 +214,9 @@ func TestKickStreamMetadata(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 	if rows[0].Language != "pt-BR" || rows[0].StartedAt != "2026-01-03T12:15:00Z" {
+		t.Error(rows[0])
+	}
+	if rows[0].ChannelID != "9007199254740993" || rows[0].BroadcastID != "123e4567-e89b-12d3-a456-426614174000" || rows[0].License != "" {
 		t.Error(rows[0])
 	}
 	raw, err := json.Marshal(rows[1])
@@ -231,8 +234,8 @@ func TestYouTubeSearchMetadata(t *testing.T) {
 		case "/youtube/v3/search":
 			return response(200, `{"items":[]}`), nil
 		}
-		return response(200, `{"items":[{"id":"abcdefghijk","status":{"privacyStatus":"public"},"snippet":{"title":"Final","liveBroadcastContent":"none",
-			"channelTitle":"Player","publishedAt":"2026-01-02T03:04:05.250Z","description":"\u0000`+want+`more"
+		return response(200, `{"items":[{"id":"abcdefghijk","status":{"privacyStatus":"public","license":"youtube"},"snippet":{"title":"Final","liveBroadcastContent":"none",
+			"channelId":"UCabc","channelTitle":"Player","publishedAt":"2026-01-02T03:04:05.250Z","description":"\u0000`+want+`more"
 		}}]}`), nil
 	})}
 	p := newProvider("youtube", "", "fixture", client)
@@ -244,6 +247,9 @@ func TestYouTubeSearchMetadata(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	got := result.Items[0]
+	if got["channel_id"] != "UCabc" || got["license"] != "youtube" || got["broadcast_id"] != nil {
+		t.Fatal("unexpected upload identity", got)
+	}
 	if got["published_at"] != "2026-01-02T03:04:05.25Z" || got["description"] != want {
 		t.Error("incorrect publication timestamp or Unicode excerpt")
 	}

@@ -85,15 +85,15 @@ func (p *provider) radioLive(ctx context.Context) (radioFeed, error) {
 	return result, nil
 }
 
-// Discovery for manual rights review never falls back to unlicensed channel uploads.
-func (p *provider) candidates(ctx context.Context, key string) (feed, error) {
+// CC discovery supplies candidates for permission checks, never a grant to use audio.
+func (p *provider) candidates(ctx context.Context, key string, allowDiscovery bool) (feed, error) {
 	if err := p.acquireYouTube(ctx); err != nil {
 		return feed{}, err
 	}
 	defer func() { <-p.gate }()
 	const ttl = 5 * time.Minute
 	slot := creativeCommon + "/" + key
-	if cached, ok := p.cache[slot]; ok && time.Since(cached.FetchedAt) < ttl {
+	if cached, ok := p.cache[slot]; ok && time.Since(cached.FetchedAt) < ttl && time.Since(p.discoveries[slot].at) < candidateDiscoveryTTL {
 		return cached, nil
 	}
 	delete(p.cache, slot)
@@ -102,7 +102,11 @@ func (p *provider) candidates(ctx context.Context, key string) (feed, error) {
 	}
 	var items []item
 	delay := candidateDiscoveryTTL
-	ids, err := p.youtubeIDs(ctx, key, creativeCommon, true)
+	ids, err := p.youtubeIDs(ctx, key, creativeCommon, allowDiscovery)
+	if !allowDiscovery && ids == nil {
+		// A sync must not suppress the next interactive search, even for five minutes.
+		return feed{Mode: creativeCommon, Source: p.name, FetchedAt: time.Now().UTC(), Items: []item{}, DiscoveryPending: true}, nil
+	}
 	if err == nil {
 		delay = ttl
 		items, err = p.youtubeVideos(ctx, ids, nil, key, creativeCommon)

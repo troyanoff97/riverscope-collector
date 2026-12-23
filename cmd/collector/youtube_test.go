@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -191,6 +192,10 @@ func TestYouTubeLimitsAndFailedAtom(t *testing.T) {
 	}
 	// The second live stream carries an age restriction outside the casino category.
 	videos[3] = strings.Replace(videos[3], `{`, `{"contentDetails":{"contentRating":{"ytRating":"ytAgeRestricted"}},`, 1)
+	// Only explicit publisher markers move ahead of ordinary search hits.
+	videos[27] = strings.Replace(videos[27], `"public"`, `"public","license":"creativeCommon"`, 1)
+	videos[29] = strings.Replace(videos[29], "Casino Video", "[RiverScope:one.example] Poker", 1)
+	videos[31] = strings.Replace(videos[31], `"title":`, `"description":"https://two.example/.well-known/riverscope.json","title":`, 1)
 	failed := false
 	p := newProvider("youtube", "", "fixture", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
@@ -211,12 +216,20 @@ func TestYouTubeLimitsAndFailedAtom(t *testing.T) {
 	})})
 	p.discoveries["poker"] = discovery{at: time.Now(), ids: liveIDs}
 	rows, mode, _, err := p.youtubeFeed(t.Context(), "poker", false)
-	if err != nil || mode != "search" || len(rows) != 24 || !rows[8].Live || rows[9].Live || rows[0].Mature || !rows[1].Mature {
+	if err != nil || mode != "search" || len(rows) != 24 || !rows[8].Live || rows[9].Live {
 		t.Fatal(mode, len(rows), err)
+	}
+	if rows[0].BroadcastID != "live14" || rows[1].BroadcastID != "live15" || rows[2].BroadcastID != "live0" || rows[2].Mature || !rows[3].Mature {
+		t.Fatal("lost publisher priority, discovery order or age labels")
+	}
+	uploads = uploads[:10]
+	rows, _, _, err = p.youtubeFeed(t.Context(), "poker", false)
+	if err != nil || len(rows) != 24 || !rows[13].Live || rows[14].URL != youtubeWatch+"video0" {
+		t.Fatal("did not fill free slots with live videos", len(rows), err)
 	}
 	failed = true
 	rows, mode, _, err = p.youtubeFeed(t.Context(), "poker", false)
-	if err != nil || mode != "search" || len(rows) != 9 || !rows[8].Live {
+	if err != nil || mode != "search" || len(rows) != len(liveIDs) || !rows[15].Live {
 		t.Fatal(mode, len(rows), err)
 	}
 	delete(p.discoveries, "poker")
@@ -224,6 +237,27 @@ func TestYouTubeLimitsAndFailedAtom(t *testing.T) {
 	var failure httpFailure
 	if !errors.As(err, &failure) || failure.status != 429 {
 		t.Fatal(err)
+	}
+}
+
+func TestAllVerifiedCCBroadcastsFit(t *testing.T) {
+	var ids, videos []string
+	for i := range 24 {
+		id := fmt.Sprintf("livestream%d", i)
+		ids = append(ids, id)
+		video := youtubeVideoFixture(id, "live", `"actualStartTime":"2024-01-01T00:00:00Z"`)
+		videos = append(videos, strings.Replace(video, `"public"`, `"public","license":"creativeCommon"`, 1))
+	}
+	p := newProvider("youtube", "", "fixture", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/youtube/v3/videos" || r.URL.Query().Get("id") != strings.Join(ids, ",") {
+			t.Fatal("unexpected discovery request")
+		}
+		return response(200, `{"items":[`+strings.Join(videos, ",")+`]}`), nil
+	})})
+	p.discoveries["creativeCommon/poker"] = discovery{at: time.Now(), ids: ids}
+	result, err := p.candidates(t.Context(), "poker", false)
+	if err != nil || len(result.Items) != 24 || result.Items[23].BroadcastID != ids[23] {
+		t.Fatal("lost CC candidates", len(result.Items), err)
 	}
 }
 
@@ -256,5 +290,68 @@ func TestYouTubeScheduledThenInteractive(t *testing.T) {
 	}
 	if searches != 1 || checks != 1 || p.used != 1 {
 		t.Fatal("did not reuse the fallback snapshot")
+	}
+}
+
+func TestColdChannelSyncKeepsDiscoveryPending(t *testing.T) {
+	calls := 0
+	p := newProvider("youtube", "", "fixture", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/feeds/videos.xml" {
+			return youtubeAtomFixture(channels["poker"]), nil
+		}
+		if r.URL.Path != "/youtube/v3/search" {
+			t.Fatal("unexpected URL")
+		}
+		calls++
+		return response(200, `{"items":[]}`), nil
+	})})
+	for _, discover := range []bool{false, true, true} {
+		f, err := p.collect(t.Context(), "poker", false, discover)
+		if err != nil || f.DiscoveryPending == discover || calls != min(1, p.used) {
+			t.Fatal(f, calls, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+	// A five-minute status cache may overlap the hourly discovery boundary.
+	p.discoveries["poker"] = discovery{time.Now().Add(-time.Hour), []string{}}
+	if f, err := p.collect(t.Context(), "poker", false, true); err != nil || f.DiscoveryPending || calls != 2 {
+		t.Fatal(f, calls, err)
+	}
+}
+
+func TestHostedDiscoverySharesQuotaAndHonorsCancellation(t *testing.T) {
+	searches := 0
+	p := newProvider("youtube", "", "fixture", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/feeds/videos.xml":
+			return youtubeAtomFixture(r.URL.Query().Get("channel_id")), nil
+		case "/youtube/v3/search":
+			searches++
+			return response(200, `{"items":[]}`), nil
+		default:
+			t.Fatal("unexpected upstream")
+			return nil, nil
+		}
+	})})
+	p.refreshGames(t.Context())
+	p.refreshGames(t.Context())
+	if p.used != 4 || searches != 4 || len(p.discoveries) != 4 {
+		t.Fatal(p.used, searches, p.discoveries)
+	}
+	stale := discovery{time.Now().Add(-time.Hour * 2), []string{}}
+	p.discoveries["poker"] = stale
+	p.discoveries[creativeCommon+"/poker"] = stale
+	p.refreshGames(t.Context())
+	if p.used != 5 || searches != 5 {
+		t.Fatal(p.used, searches)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	delete(p.discoveries, "poker")
+	p.discoverGames(ctx)
+	if searches != 5 {
+		t.Fatal(searches)
 	}
 }

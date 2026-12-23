@@ -3,8 +3,9 @@ name: Refresh stream index
 on:
   workflow_dispatch:
   schedule:
-    - cron: '9 * * * *'
-    - cron: '39 * * * *'
+    - cron: '9 */6 * * *'
+    - cron: '9 1-5,7-11,13-17,19-23 * * *'
+    - cron: '19,29,39,49,59 * * * *'
 
 permissions: {}
 concurrency:
@@ -16,9 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 9
     steps:
-      - name: Refresh and verify all six feeds
+      - name: Refresh the six feeds and verify the broadcast rights scan
         env:
-          DISCOVER: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '9 * * * *' }}
+          DISCOVER: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.schedule, '9 ') }}
+          DISCOVER_CC: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '9 */6 * * *' }}
         run: |
           python3 - <<'PY'
           import json
@@ -31,22 +33,32 @@ jobs:
 
           origin = "https://riverscope-collector.onrender.com"
           endpoint = origin + "/v1/refresh"
-          topics = ("casino", "poker", "cs2")
+          watch_topics = ("casino", "poker")
+          topics = (*watch_topics, "cs2")
+          unavailable = (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
 
-          # Warm the collector's live ID cache once per hour. The other run
-          # only verifies current uploads and surviving candidates.
+          # Select discovery by scheduled slot, even when Actions starts late.
           if os.environ.get("DISCOVER") == "true":
-              for topic in topics:
+              for i, topic in enumerate(topics):
                   try:
-                      with urlopen(origin + "/v1/live/youtube?topic=" + topic, timeout=105) as response:
+                      with urlopen(origin + "/v1/live/youtube?topic=" + topic, timeout=105 if i == 0 else 15) as response:
                           response.read(512 * 1024)
                   except (OSError, HTTPException):
                       print(f"::warning::YouTube discovery unavailable for {topic}")
+          if os.environ.get("DISCOVER_CC") == "true":
+              for topic in watch_topics:
+                  try:
+                      with urlopen(origin + "/v1/radio/candidates?topic=" + topic, timeout=15) as response:
+                          result = json.loads(response.read(512 * 1024))
+                          if result["mode"] != "creativeCommon" or result.get("discovery_pending"):
+                              raise ValueError("missing discovery")
+                  except unavailable:
+                      print(f"::warning::CC discovery unavailable for {topic}")
 
-          def timestamp(value, max_age):
+          def timestamp(value, max_age, since=None):
               instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
               age = (datetime.now(timezone.utc) - instant).total_seconds()
-              if not -15 <= age <= max_age:
+              if not -15 <= age <= max_age or (since and instant < since):
                   raise ValueError("stale timestamp")
               return instant.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -74,22 +86,72 @@ jobs:
                       rows.append(f"| {provider} / {topic} | {mode} | {count} | {live} | {stamp} |")
               return "\n".join(rows)
 
+          def verify_watch(result, since):
+              stamp = timestamp(result["checked_at"], 180, since)
+              status = result["status"]
+              if status not in {"searching", "listening", "connecting", "retrying", "degraded"} or type(result["active"]) is not bool:
+                  raise ValueError("invalid scan status")
+              feeds = {(f["provider"], f["topic"]): f for f in result["feeds"]}
+              active = "yes" if result["active"] else "no"
+              rows = [
+                  f"### Broadcast rights · {stamp} · {status} · active: {active}",
+                  "", "| Feed | Live | CC BY | Approved | Discovery | Checked |",
+                  "| --- | ---: | ---: | ---: | --- | --- |",
+              ]
+              failed = False
+              for provider in ("kick", "youtube"):
+                  for topic in watch_topics:
+                      feed = feeds[provider, topic]
+                      counts = [feed[k] for k in ("live", "cc", "approved")]
+                      if any(type(n) is not int or not 0 <= n <= 48 for n in counts):
+                          raise ValueError("invalid watch counts")
+                      live, cc, approved = counts
+                      if type(feed["ok"]) is not bool or type(feed["discovery_pending"]) is not bool:
+                          raise ValueError("invalid feed state")
+                      discovery = "pending" if feed["discovery_pending"] else "complete"
+                      if provider == "kick":
+                          discovery = "—"
+                      if not feed["ok"]:
+                          failed = True
+                          checked = "failed"
+                      else:
+                          checked = timestamp(feed["checked_at"], 360)
+                      rows.append(f"| {provider} / {topic} | {live} | {cc} | {approved} | {discovery} | {checked} |")
+              return "\n".join(rows), failed
+
           # Allow a cold start, then leave a full minute between refresh requests.
-          for attempt, timeout in enumerate((105, 60, 55), 1):
+          first_timeout = 60 if os.environ.get("DISCOVER") == "true" else 105
+          for attempt, timeout in enumerate((first_timeout, 60, 55), 1):
               if attempt > 1:
                   time.sleep(62)
               try:
                   request = Request(endpoint, data=b"{}", headers={"Content-Type": "application/json"})
+                  since = datetime.now(timezone.utc).replace(microsecond=0)
                   with urlopen(request, timeout=timeout) as response:
                       summary = verify(json.loads(response.read(102400)))
                   break
               except HTTPError as exc:
                   print(f"Attempt {attempt}: HTTP {exc.code}")
-              except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+              except unavailable:
                   print(f"Attempt {attempt}: unavailable or incomplete index")
           else:
               raise SystemExit("Unable to verify a fresh stream index")
 
+          # The refresh wakes a separate worker. Do not count the previous scan.
+          deadline = time.monotonic() + 50
+          while (remaining := deadline - time.monotonic()) > 0:
+              try:
+                  with urlopen(origin + "/v1/watch", timeout=min(8, remaining)) as response:
+                      watch, failed = verify_watch(json.loads(response.read(102400)), since)
+                  break
+              except unavailable:
+                  time.sleep(max(0, min(3, deadline - time.monotonic())))
+          else:
+              watch, failed = "No fresh broadcast rights scan within 50 seconds.", True
+
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
               print(summary, file=output)
+              print("\n" + watch, file=output)
+          if failed:
+              raise SystemExit("Broadcast rights scan unavailable or incomplete")
           PY

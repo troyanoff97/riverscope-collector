@@ -66,6 +66,17 @@ func TestRAGRejectsInvalidInput(t *testing.T) {
 		{"POST", "/v1/radio", "{}", 405},
 		{"GET", "/v1/radio", "{}", 400},
 		{"GET", "/v1/radio?station=WWG98", "", 400},
+		{"POST", "/v1/watch", "{}", 405},
+		{"GET", "/v1/watch?url=x", "", 400},
+		{"GET", "/v1/watch", "{}", 400},
+		{"GET", "/v1/watch/speech", "", 405},
+		{"POST", "/v1/watch/speech?url=x", `{"mature":true}`, 400},
+		{"POST", "/v1/watch/speech", "{}", 400},
+		{"POST", "/v1/watch/speech", `{"mature":"true"}`, 400},
+		{"POST", "/v1/watch/speech", `{"mature":null}`, 400},
+		{"POST", "/v1/watch/speech", `{"mature":1}`, 400},
+		{"POST", "/v1/watch/speech", `{"mature":false,"mature":true}`, 400},
+		{"POST", "/v1/watch/speech", `{"mature":true,"url":"https://invalid.test"}`, 400},
 		{"POST", "/v1/ask?", "{}", 400},
 		{"POST", "/v1/refresh?force=1", "{}", 400},
 		{"POST", "/v1/refresh", `{"url":"https://invalid.test"}`, 400},
@@ -95,8 +106,16 @@ func TestRAGRejectsInvalidInput(t *testing.T) {
 
 func TestRAGLoopbackOnly(t *testing.T) {
 	t.Setenv("RIVERSCOPE_RAG", "1")
-	for path, route := range ragRoutes() {
-		data := map[string]string{"/v1/refresh": "{ }", "/v1/ask": `{"question":"Кто сейчас в эфире?"}`}[path]
+	routes := ragRoutes()
+	if routes["/v1/watch"].perMinute != 240 || routes["/v1/watch/speech"].perMinute != 120 {
+		t.Fatal("wrong watch quotas")
+	}
+	for path, route := range routes {
+		data := map[string]string{
+			"/v1/refresh":      "{ }",
+			"/v1/ask":          `{"question":"Кто сейчас в эфире?"}`,
+			"/v1/watch/speech": `{ "mature": false }`,
+		}[path]
 		r := ragRequest(route.method, path, data)
 		r.Header.Set("Authorization", "private")
 		r.Header.Set("Cookie", "private")
@@ -119,6 +138,14 @@ func TestRAGLoopbackOnly(t *testing.T) {
 		route.forward(w, r)
 		if w.Code != 200 || w.Body.String() != `{"mode":"ok"}` || w.Header().Get("Set-Cookie") != "" {
 			t.Fatal(path, w.Code, w.Body)
+		}
+		if path == "/v1/watch/speech" {
+			data = `{"mature":true}`
+			w = httptest.NewRecorder()
+			route.forward(w, ragRequest("POST", path, data))
+			if w.Code != 200 {
+				t.Fatal(w.Code)
+			}
 		}
 	}
 }

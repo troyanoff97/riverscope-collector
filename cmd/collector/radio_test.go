@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -166,5 +167,60 @@ func TestRadioCandidates(t *testing.T) {
 	}
 	if request(handler(nil, ""), route+"poker", "").Code != 503 {
 		t.Fatal("expected missing credentials")
+	}
+}
+
+func TestCandidateSyncDoesNotDiscover(t *testing.T) {
+	const path = "/v1/radio/candidates?topic=poker"
+	const slot = "creativeCommon/poker"
+	var searches, checks int
+	p := newProvider("youtube", "", "secret", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/youtube/v3/search":
+			searches++
+			return response(200, `{"items":[{"id":{"videoId":"live"}}]}`), nil
+		case "/youtube/v3/videos":
+			checks++
+			return response(200, `{"items":[{"id":"live","status":{"license":"creativeCommon","privacyStatus":"public"},
+				"snippet":{"channelId":"UCxyz","channelTitle":"Poker","title":"Final","liveBroadcastContent":"live"},
+				"liveStreamingDetails":{"actualStartTime":"2024-01-01T03:00:00+03:00"}}]}`), nil
+		}
+		t.Fatal("unexpected source")
+		return nil, nil
+	})})
+	h := handler(map[string]*provider{"youtube": p}, "")
+	background := func() feed {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("X-RiverScope-Sync", "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var f feed
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &f) != nil || f.Mode != creativeCommon || f.Items == nil {
+			t.Fatal(w.Code, w.Body)
+		}
+		return f
+	}
+	for _, d := range []discovery{{}, {time.Now().Add(-7 * time.Hour), []string{"old"}}} {
+		p.discoveries[slot] = d
+		if f := background(); !f.DiscoveryPending || len(f.Items) != 0 || len(p.cache) != 0 || p.used+searches+checks != 0 {
+			t.Fatal("sync without discovery", f)
+		}
+	}
+	if request(h, path, "").Code != 200 || searches != 1 || checks != 1 {
+		t.Fatal("interactive search suppressed")
+	}
+	delete(p.cache, slot)
+	f := background()
+	if f.DiscoveryPending || len(f.Items) != 1 || p.used != 1 || searches != 1 || checks != 2 {
+		t.Fatal("sync should verify only", f)
+	}
+	row := f.Items[0]
+	if row.ChannelID != "UCxyz" || row.BroadcastID != "live" || row.License != creativeCommon || row.StartedAt != "2024-01-01T00:00:00Z" {
+		t.Fatal("missing broadcast metadata", row)
+	}
+	delete(p.cache, slot)
+	p.discoveries[slot] = discovery{time.Now(), []string{}}
+	if f := background(); f.DiscoveryPending || len(f.Items) != 0 || searches != 1 || checks != 2 {
+		t.Fatal("an empty search result is not pending", f)
 	}
 }

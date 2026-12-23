@@ -152,7 +152,7 @@ UTC timestamps approximate radio reception and can differ from YouTube playback.
 
 ### Finding licensed broadcasts
 
-`GET /v1/radio/candidates?topic=poker` also accepts `casino`. This metadata feed is for manual review. It uses the shared YouTube search budget and [filters live videos by license](https://developers.google.com/youtube/data/reference/rest/v3/search/list#videoLicense). The collector caches IDs separately for six hours and rechecks live status and [`status.license`](https://developers.google.com/youtube/data/reference/rest/v3/videos#status.license) every five minutes on demand. Failed requests also observe those intervals. Results use `mode=creativeCommon`, preserve age labels and may be empty. A CC BY label alone does not authorize downloading audio from YouTube. Check the rights holder and obtain a separate authorized source before transcription.
+`GET /v1/radio/candidates?topic=poker` also accepts `casino`. The [live monitor](https://troyanoff97.github.io/riverscope-engine/#speech/watch) checks these candidates and the main directories for separate, authorized simulcasts. It uses the shared YouTube search budget and [filters live videos by license](https://developers.google.com/youtube/data/reference/rest/v3/search/list#videoLicense). The collector caches IDs separately for six hours and rechecks live status and [`status.license`](https://developers.google.com/youtube/data/reference/rest/v3/videos#status.license) every five minutes on demand. Failed requests also observe those intervals. Results use `mode=creativeCommon`, preserve age labels and may be empty. A CC BY label alone does not authorize downloading audio from YouTube. The monitor requires an explicitly licensed Podcasting 2.0 live feed or a broadcaster permission document before connecting to an independent MP3.
 
 ## Hosted answers and scheduled indexing
 
@@ -164,7 +164,9 @@ The [speech archive](https://troyanoff97.github.io/riverscope-engine/#speech) se
 | --- | --- |
 | `POST /v1/ask` | JSON question, 2–180 characters. The gateway allows up to 3 concurrent requests and 30 requests per minute per instance. |
 | [GET /v1/index](https://riverscope-collector.onrender.com/v1/index) | Model readiness, last complete collection cycle, counts and timestamps for each feed. |
-| `POST /v1/refresh` | An empty JSON object triggers a bounded refresh of the configured CS2, poker and casino feeds. One refresh per minute per instance. |
+| [GET /v1/watch](https://riverscope-collector.onrender.com/v1/watch) | Most recent [broadcast rights scan](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/watch.md) for live poker and casino feeds on KICK and YouTube. |
+| `POST /v1/watch/speech` | Accepts only `{"mature":true}` or `{"mature":false}`. Returns the active stream and its rolling transcript only after age confirmation. Questions use `domain=watch`, `stream_id` and `mature=true`. |
+| `POST /v1/refresh` | An empty JSON object refreshes the six feeds and wakes the asynchronous rights scanner. One refresh per minute per instance. |
 
 ```sh
 curl --max-time 105 -fsS https://riverscope-collector.onrender.com/v1/ask \
@@ -172,7 +174,13 @@ curl --max-time 105 -fsS https://riverscope-collector.onrender.com/v1/ask \
   -d '{"question":"Who is live now?","domain":"streams","provider":"kick","topic":"cs2","locale":"en"}'
 ```
 
-[GitHub Actions](.github/workflows/refresh.yml) requests and verifies a refresh at minutes 09 and 39 UTC. Each [run summary](https://github.com/troyanoff97/riverscope-collector/actions/workflows/refresh.yml) reports counts, live status totals, feed mode and UTC collection times without recording stream content or questions. The active worker also checks all six feeds every five minutes, subject to cache lifetimes. The service rebuilds its current snapshot on startup. Free instances can sleep between jobs. [GitHub can delay scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) or suspend schedules after 60 days of repository inactivity. Brief broadcasts can be missed.
+[GitHub Actions](.github/workflows/refresh.yml) schedules a refresh every ten minutes at :09, :19, :29, :39, :49 and :59 UTC. At :09 it requests YouTube discovery for all three topics. At 00:09, 06:09, 12:09 and 18:09 UTC it also requests CC BY candidates for poker and casino, up to eight additional scheduled searches per day. Manual runs request both kinds of discovery. All searches share the same cache limits and quota.
+
+The hosted Go process also requests discovery on startup and checks every five minutes for expired gaming searches. This uses the same one-hour and six-hour caches, including when a scheduled job runs in parallel. A restart resets the in-process counter and may use extra project quota. Other scheduled runs verify cached IDs. A background request with `X-RiverScope-Sync: 1` leaves `discovery_pending: true` when candidate IDs are missing or expired. The next discovery can still run immediately. A completed search with no matches returns an empty list without that flag.
+
+Each [run summary](https://github.com/troyanoff97/riverscope-collector/actions/workflows/refresh.yml) reports the six feeds and waits up to 50 seconds for a fresh rights scan. It shows live, CC BY and approved counts for each provider and topic. A pending search is listed separately. A failed feed or missing fresh scan fails the job. The workflow records no stream content or questions.
+
+The active worker also checks all six feeds every five minutes, subject to cache lifetimes. The service rebuilds its current snapshot on startup. Free instances can sleep between jobs. [GitHub can delay scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) or suspend schedules after 60 days of repository inactivity. Brief broadcasts can be missed.
 
 ## Deployment
 

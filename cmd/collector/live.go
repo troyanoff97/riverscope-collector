@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -19,6 +20,9 @@ type item struct {
 	Title       string `json:"title"`
 	URL         string `json:"url"`
 	Channel     string `json:"channel"`
+	ChannelID   string `json:"channel_id,omitempty"`
+	BroadcastID string `json:"broadcast_id,omitempty"`
+	License     string `json:"license,omitempty"`
 	Thumbnail   string `json:"thumbnail"`
 	Live        bool   `json:"live"`
 	Mature      bool   `json:"mature,omitempty"`
@@ -29,12 +33,12 @@ type item struct {
 }
 
 type feed struct {
-	Fallback    string `json:"fallback,omitempty"`
-	channelOnly bool
-	Mode        string    `json:"mode"`
-	Source      string    `json:"source"`
-	Items       []item    `json:"items"`
-	FetchedAt   time.Time `json:"fetched_at"`
+	Fallback         string    `json:"fallback,omitempty"`
+	DiscoveryPending bool      `json:"discovery_pending,omitempty"`
+	Mode             string    `json:"mode"`
+	Source           string    `json:"source"`
+	Items            []item    `json:"items"`
+	FetchedAt        time.Time `json:"fetched_at"`
 }
 
 type topic struct{ twitch, kick, youtube string }
@@ -46,10 +50,11 @@ var topics = map[string]topic{
 }
 
 var (
-	errSchema    = errors.New("unexpected upstream payload")
-	errThrottled = errors.New("rate limited")
-	validID      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,180}$`)
-	languageTag  = regexp.MustCompile(`^[a-zA-Z]{2,8}(-[a-zA-Z0-9]{1,8})*$`)
+	errSchema       = errors.New("unexpected upstream payload")
+	errThrottled    = errors.New("rate limited")
+	validID         = regexp.MustCompile(`^[A-Za-z0-9_-]{1,180}$`)
+	kickBroadcastID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	languageTag     = regexp.MustCompile(`^[a-zA-Z]{2,8}(-[a-zA-Z0-9]{1,8})*$`)
 )
 
 type httpFailure struct {
@@ -287,12 +292,15 @@ func (p *provider) kickPage(ctx context.Context, h http.Header, id, cursor strin
 	}
 	var res struct {
 		Data []struct {
-			Title, Thumbnail string
-			Channel          struct{ Slug string }
-			User             struct{ Username string } `json:"broadcaster_user"`
-			Mature           bool                      `json:"has_mature_content"`
-			Language         string                    `json:"language_code"`
-			StartedAt        string                    `json:"started_at"`
+			ID, Title, Thumbnail string
+			Channel              struct{ Slug string }
+			User                 struct {
+				ID       json.RawMessage
+				Username string
+			} `json:"broadcaster_user"`
+			Mature    bool   `json:"has_mature_content"`
+			Language  string `json:"language_code"`
+			StartedAt string `json:"started_at"`
 		}
 		Pagination struct {
 			Next string `json:"next_cursor"`
@@ -312,8 +320,17 @@ func (p *provider) kickPage(ctx context.Context, h http.Header, id, cursor strin
 		if len(r.Language) > 63 || !languageTag.MatchString(r.Language) {
 			r.Language = ""
 		}
+		// KICK v2 uses a numeric broadcaster ID and a separate UUID per session.
+		channelID := string(r.User.ID)
+		if n, err := strconv.ParseUint(channelID, 10, 64); err != nil || n == 0 {
+			channelID = ""
+		}
+		if !kickBroadcastID.MatchString(r.ID) {
+			r.ID = ""
+		}
 		out = append(out, item{
 			Title: r.Title, URL: "https://kick.com/" + r.Channel.Slug, Channel: r.User.Username,
+			ChannelID: channelID, BroadcastID: r.ID,
 			Thumbnail: imageURL(r.Thumbnail), Live: true, Mature: r.Mature,
 			Language: r.Language, StartedAt: utcTimestamp(r.StartedAt),
 		})
