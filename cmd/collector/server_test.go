@@ -54,7 +54,7 @@ func TestHTTPContract(t *testing.T) {
 		{"/v1/live/twitter?topic=poker", 404, "unknown_source"},
 		{"/v1/live/twitch?topic=poker", 503, "not_configured"},
 		{"/v1/live/kick?topic=cs2", 503, "not_configured"},
-		{"/v1/live/youtube?topic=casino", 503, "not_configured"},
+		{"/v1/live/youtube?topic=unknown", 400, "invalid_query"},
 	} {
 		w := request(h, tc.path, "https://troyanoff97.github.io")
 		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) || w.Header().Get("Access-Control-Allow-Origin") != "https://troyanoff97.github.io" || w.Header().Get("Cache-Control") != "no-store" {
@@ -224,8 +224,14 @@ func TestKickStreamMetadata(t *testing.T) {
 
 func TestYouTubeSearchMetadata(t *testing.T) {
 	want := strings.Repeat("я", 1999) + "🎲"
-	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
-		return response(200, `{"items":[{"id":{"videoId":"abcdefghijk"},"snippet":{
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/feeds/videos.xml":
+			return youtubeAtomFixture(r.URL.Query().Get("channel_id"), "abcdefghijk"), nil
+		case "/youtube/v3/search":
+			return response(200, `{"items":[]}`), nil
+		}
+		return response(200, `{"items":[{"id":"abcdefghijk","status":{"privacyStatus":"public"},"snippet":{"title":"Final","liveBroadcastContent":"none",
 			"channelTitle":"Player","publishedAt":"2026-01-02T03:04:05.250Z","description":"\u0000`+want+`more"
 		}}]}`), nil
 	})}
@@ -256,10 +262,19 @@ func TestBackoffAndSecrets(t *testing.T) {
 		return res, nil
 	})})
 	ok := newProvider("youtube", "", "private", &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/feeds/videos.xml" {
+			if r.Header.Get("X-Goog-Api-Key") != "" {
+				t.Error("key on Atom request")
+			}
+			return youtubeAtomFixture(r.URL.Query().Get("channel_id"), "abcdefghijk"), nil
+		}
 		if r.Header.Get("X-Goog-Api-Key") != "private" || strings.Contains(r.URL.String(), "private") {
 			t.Error("API key must use the header")
 		}
-		return response(200, `{"items":[{"id":{"videoId":"abcdefghijk"},"snippet":{"title":"Live","channelTitle":"Player","liveBroadcastContent":"live","thumbnails":{"medium":{"url":"https://i.ytimg.com/foo.jpg"}}}}]}`), nil
+		if r.URL.Path == "/youtube/v3/search" {
+			return response(200, `{"items":[{"id":{"videoId":"abcdefghijk"}}]}`), nil
+		}
+		return response(200, `{"items":[{"id":"abcdefghijk","status":{"privacyStatus":"public"},"liveStreamingDetails":{"actualStartTime":"2026-01-01T00:00:00Z"},"snippet":{"title":"Live","channelTitle":"Player","liveBroadcastContent":"live","thumbnails":{"medium":{"url":"https://i.ytimg.com/foo.jpg"}}}}]}`), nil
 	})})
 	h := handler(map[string]*provider{"twitch": bad, "youtube": ok}, "")
 	for range 2 {
@@ -275,8 +290,8 @@ func TestBackoffAndSecrets(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	ok.used = 90
-	if _, err := ok.snapshot(t.Context(), "cs2", false); !errors.Is(err, errThrottled) {
-		t.Fatal("quota ignored")
+	if f, err := ok.snapshot(t.Context(), "cs2", false); err != nil || f.Fallback != "quota" || f.Mode != "atom" || f.Items[0].Live {
+		t.Fatal("quota fallback missing")
 	}
 	bad.blockedUntil = time.Time{}
 	bad.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) { return nil, errors.New("network failure: private") })
@@ -327,5 +342,28 @@ func TestSchemaChange(t *testing.T) {
 		if _, _, err := p.kickPage(context.Background(), nil, "1", ""); !errors.Is(err, errSchema) {
 			t.Errorf("%s: %v", s, err)
 		}
+	}
+}
+
+func TestFailedChannelDoesNotBlockAnotherTopic(t *testing.T) {
+	attempts := 0
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		id := r.URL.Query().Get("channel_id")
+		if id == channels["cs2"] {
+			attempts++
+			return response(502, "down"), nil
+		}
+		return youtubeAtomFixture(id, "abcdefghijk"), nil
+	})}
+	p := newProvider("youtube", "", "", client)
+	if _, err := p.snapshot(t.Context(), "cs2", false); err == nil {
+		t.Fatal("expected an upstream error")
+	}
+	f, err := p.snapshot(t.Context(), "casino", false)
+	if err != nil || f.Mode != "atom" || len(f.Items) != 1 || !f.Items[0].Mature || f.Items[0].Live {
+		t.Fatal(f, err)
+	}
+	if _, err = p.snapshot(t.Context(), "cs2", false); !errors.Is(err, errThrottled) || attempts != 1 {
+		t.Fatal("missing per-channel backoff")
 	}
 }

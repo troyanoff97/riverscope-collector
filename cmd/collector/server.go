@@ -15,6 +15,7 @@ import (
 )
 
 type provider struct {
+	retryTopic           map[string]time.Time
 	name, id, secret     string
 	client               *http.Client
 	gate                 chan struct{}
@@ -26,11 +27,12 @@ type provider struct {
 	pacific              *time.Location
 	used                 int
 	day                  string
+	discoveries          map[string]discovery
 }
 
 func newProvider(name, id, secret string, c *http.Client) *provider {
 	loc, _ := time.LoadLocation("America/Los_Angeles")
-	p := &provider{name: name, id: id, secret: secret, client: c, gate: make(chan struct{}, 1), cache: make(map[string]feed), pacific: loc}
+	p := &provider{name: name, id: id, secret: secret, client: c, gate: make(chan struct{}, 1), cache: make(map[string]feed), retryTopic: make(map[string]time.Time), discoveries: make(map[string]discovery), pacific: loc}
 	p.publish(initialStatus(name, id, secret))
 	return p
 }
@@ -40,6 +42,10 @@ var errMissingKeys = errors.New("not_configured")
 // One in-flight refresh per provider. Waiting callers reuse its result.
 // Only fixed topic/mode combinations can reach this cache.
 func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, error) {
+	return p.collect(ctx, key, clips, true)
+}
+
+func (p *provider) collect(ctx context.Context, key string, clips, allowDiscovery bool) (feed, error) {
 	select {
 	case p.gate <- struct{}{}:
 	case <-ctx.Done():
@@ -58,7 +64,7 @@ func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, 
 		ttl = 15 * time.Minute
 		mode = "atom"
 	case p.name == "youtube":
-		ttl = time.Hour
+		ttl = 5 * time.Minute
 		mode = "search"
 	case p.id == "" || p.secret == "":
 		return feed{}, errMissingKeys
@@ -67,11 +73,11 @@ func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, 
 		mode = "clips"
 	}
 	slot := mode + "/" + key
-	if existing, ok := p.cache[slot]; ok && time.Since(existing.FetchedAt) < ttl {
+	if existing, ok := p.cache[slot]; ok && time.Since(existing.FetchedAt) < ttl && !(allowDiscovery && existing.channelOnly) {
 		return existing, nil
 	}
 	delete(p.cache, slot)
-	if time.Now().Before(p.blockedUntil) {
+	if time.Now().Before(p.blockedUntil) || time.Now().Before(p.retryTopic[key]) {
 		return feed{}, errThrottled
 	}
 	previous := p.status.Load()
@@ -79,8 +85,9 @@ func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, 
 	p.publish(progress)
 	var items []item
 	var err error
-	if atom {
-		items, err = p.channelFeed(ctx, channels[key])
+	var fallback string
+	if p.name == "youtube" {
+		items, mode, fallback, err = p.youtubeFeed(ctx, key, allowDiscovery)
 	} else {
 		items, err = p.query(ctx, t, clips)
 	}
@@ -101,18 +108,40 @@ func (p *provider) snapshot(ctx context.Context, key string, clips bool) (feed, 
 				err = errThrottled
 			}
 		}
-		p.blockedUntil = time.Now().Add(delay)
+		until := time.Now().Add(delay)
+		// A single missing or malformed channel must not pause unrelated topics.
+		if p.name == "youtube" && !errors.Is(err, errThrottled) && failureLabel(err) != "auth" {
+			p.retryTopic[key] = until
+		} else {
+			p.blockedUntil = until
+		}
 		progress.State = "backoff"
 		progress.LastError = failureLabel(err)
-		progress.RetryAt = p.blockedUntil.UTC()
+		progress.RetryAt = until.UTC()
 		p.publish(progress)
 		slog.Warn("refresh failed", "source", p.name, "mode", mode, "topic", key, "error", err, "retry_in", delay.String())
 		return feed{}, err
 	}
 	p.failures = 0
+	delete(p.retryTopic, key)
 	stamp := time.Now().UTC()
-	p.publish(sourceStatus{State: "ok", Mode: previous.Mode, Topic: key, LastSuccess: stamp})
-	current := feed{Mode: mode, Source: p.name, Items: items, FetchedAt: stamp}
+	success := sourceStatus{State: "ok", Mode: previous.Mode, Topic: key, LastSuccess: stamp}
+	if fallback != "" {
+		success.Mode = "atom"
+		success.LastError = fallback
+		if fallback == "quota" {
+			success.LastError = "rate_limited"
+		}
+	} else if p.name == "youtube" && p.secret != "" {
+		success.Mode = "api"
+	}
+	p.publish(success)
+	if key == "casino" {
+		for i := range items {
+			items[i].Mature = true
+		}
+	}
+	current := feed{Mode: mode, Source: p.name, Items: items, FetchedAt: stamp, Fallback: fallback, channelOnly: p.name == "youtube" && !atom && !allowDiscovery}
 	p.cache[slot] = current
 	// Expire even when a visitor never returns.
 	time.AfterFunc(ttl, func() {
@@ -186,7 +215,9 @@ func handler(providers map[string]*provider, extra string) http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
-		result, err := p.snapshot(ctx, key, mode == "clips")
+		// A background sync verifies channel videos and cached live IDs. Only
+		// interactive requests can spend a separate search.list quota entry.
+		result, err := p.collect(ctx, key, mode == "clips", r.Header.Get("X-RiverScope-Sync") != "1")
 		switch {
 		case err == nil:
 			writeJSON(w, 200, result)

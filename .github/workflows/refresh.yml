@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - name: Refresh and verify all four feeds
+      - name: Refresh and verify all six feeds
         run: |
           python3 - <<'PY'
           import json
@@ -45,10 +45,10 @@ jobs:
                   "", "| Feed | Items | Collected |", "| --- | ---: | --- |",
               ]
               for provider, max_age in (("kick", 120), ("youtube", 1000)):
-                  for topic in ("cs2", "poker"):
+                  for topic in ("cs2", "poker", "casino"):
                       feed = feeds[provider, topic]
                       count = feed["items"]
-                      if type(count) is not int or count < 0:
+                      if type(count) is not int or not 0 <= count <= 24:
                           raise ValueError("invalid count")
                       stamp = timestamp(feed["fetched_at"], max_age)
                       rows.append(f"| {provider} / {topic} | {count} | {stamp} |")

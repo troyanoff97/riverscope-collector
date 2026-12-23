@@ -62,7 +62,13 @@ func TestStatusNoUpstreamOrSecrets(t *testing.T) {
 
 func TestStatusRecovery(t *testing.T) {
 	var calls int
-	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/feeds/videos.xml" {
+			if calls == 1 {
+				return response(429, "private"), nil
+			}
+			return youtubeAtomFixture(r.URL.Query().Get("channel_id")), nil
+		}
 		calls++
 		if calls == 2 {
 			return response(429, "private response body"), nil
@@ -109,7 +115,10 @@ func TestStatusRecovery(t *testing.T) {
 
 func TestStatusDuringFetch(t *testing.T) {
 	started, resume := make(chan struct{}), make(chan struct{})
-	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/feeds/videos.xml" {
+			return youtubeAtomFixture(r.URL.Query().Get("channel_id")), nil
+		}
 		close(started)
 		<-resume
 		return response(200, `{"items":[]}`), nil

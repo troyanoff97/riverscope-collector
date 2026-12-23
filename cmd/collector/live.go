@@ -29,18 +29,20 @@ type item struct {
 }
 
 type feed struct {
-	Mode      string    `json:"mode"`
-	Source    string    `json:"source"`
-	Items     []item    `json:"items"`
-	FetchedAt time.Time `json:"fetched_at"`
+	Fallback    string `json:"fallback,omitempty"`
+	channelOnly bool
+	Mode        string    `json:"mode"`
+	Source      string    `json:"source"`
+	Items       []item    `json:"items"`
+	FetchedAt   time.Time `json:"fetched_at"`
 }
 
 type topic struct{ twitch, kick, youtube string }
 
 var topics = map[string]topic{
-	"poker":  {"Poker", "Poker", "poker tournament highlights"},
+	"poker":  {"Poker", "Poker", "poker tournament|poker live"},
 	"cs2":    {"Counter-Strike", "Counter-Strike 2", "Counter Strike 2 esports"},
-	"casino": {"Slots", "Slots & Casino", "casino history documentary"},
+	"casino": {"Slots", "Slots & Casino", "casino blackjack|roulette|casino live -bonus -promo"},
 }
 
 var (
@@ -81,6 +83,9 @@ func getJSON(ctx context.Context, c *http.Client, endpoint string, form url.Valu
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
+		if req.URL.Host == "www.googleapis.com" && (resp.StatusCode == 400 || resp.StatusCode == 403) {
+			return youtubeFailure(resp)
+		}
 		return httpFailure{resp.StatusCode, retryDelay(resp.Header)}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -163,9 +168,6 @@ func descriptionExcerpt(raw string) string {
 }
 
 func (p *provider) query(ctx context.Context, t topic, clips bool) ([]item, error) {
-	if p.name == "youtube" {
-		return p.youtube(ctx, t.youtube)
-	}
 	h, err := p.auth(ctx)
 	if err != nil {
 		return nil, err
@@ -319,55 +321,11 @@ func (p *provider) kickPage(ctx context.Context, h http.Header, id, cursor strin
 	return out, res.Pagination.Next, nil
 }
 
-func (p *provider) youtube(ctx context.Context, term string) ([]item, error) {
-	now := time.Now().In(p.pacific)
-	date := now.Format(time.DateOnly)
-	if date != p.day {
-		p.day = date
-		p.used = 0
-	}
-	if p.used >= 90 {
-		return nil, errThrottled
-	}
-	p.used++
-	q := url.Values{"part": {"snippet"}, "type": {"video"}, "q": {term}, "maxResults": {"24"}, "safeSearch": {"strict"}}
-	h := http.Header{}
-	h.Set("X-Goog-Api-Key", p.secret)
-	var res struct {
-		Items []struct {
-			ID      struct{ VideoID string }
-			Snippet struct {
-				Title, ChannelTitle, LiveBroadcastContent string
-				Description, PublishedAt                  string
-				Thumbnails                                struct{ Medium struct{ URL string } }
-			}
-		}
-	}
-	if err := getJSON(ctx, p.client, "https://www.googleapis.com/youtube/v3/search?"+q.Encode(), nil, h, &res); err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return nil, errSchema
-	}
-	out := make([]item, 0, len(res.Items))
-	for _, r := range res.Items {
-		if !validID.MatchString(r.ID.VideoID) || r.Snippet.ChannelTitle == "" {
-			return nil, errSchema
-		}
-		s := r.Snippet
-		out = append(out, item{
-			Title: s.Title, URL: "https://www.youtube.com/watch?v=" + r.ID.VideoID, Channel: s.ChannelTitle,
-			Thumbnail: imageURL(s.Thumbnails.Medium.URL), Live: s.LiveBroadcastContent == "live",
-			Description: descriptionExcerpt(s.Description), PublishedAt: utcTimestamp(s.PublishedAt),
-		})
-	}
-	return out, nil
-}
-
 // RSS fallback uses only fixed, independently verified channel IDs.
 var channels = map[string]string{
-	"poker": "UCGWkDcYbDKP9r--ym28YwAQ",
-	"cs2":   "UCPq2ETz4aAGo2Z-8JisDPIA",
+	"casino": "UCtECIaiIEYDEPJ4-cJyXekg", // Inside Asian Gaming
+	"poker":  "UCGWkDcYbDKP9r--ym28YwAQ",
+	"cs2":    "UCPq2ETz4aAGo2Z-8JisDPIA",
 }
 
 func (p *provider) channelFeed(ctx context.Context, id string) ([]item, error) {

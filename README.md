@@ -7,7 +7,7 @@ RiverScope pairs an offline library of game data with a viewer for current broad
 
 [![RiverScope pipeline with import totals and a measured loopback load test](docs/pipeline.png)](https://troyanoff97.github.io/riverscope-engine/#pipeline)
 
-The public deployment lists [live KICK streams](https://troyanoff97.github.io/riverscope-engine/#live/kick) and recent YouTube uploads for poker and CS2. The collector uses application credentials for KICK and public channel feeds for YouTube. The [pipeline viewer](https://troyanoff97.github.io/riverscope-engine/#pipeline) replays a recorded interruption, a rate limit and recovery of the same file.
+The public deployment lists [live KICK streams](https://troyanoff97.github.io/riverscope-engine/#live/kick) and recent YouTube uploads for poker, CS2 and [casino industry coverage](https://troyanoff97.github.io/riverscope-engine/#live/youtube/casino). The collector uses application credentials for KICK and public channel feeds for YouTube. The [pipeline viewer](https://troyanoff97.github.io/riverscope-engine/#pipeline) replays a recorded interruption, a rate limit and recovery of the same file.
 
 ```mermaid
 flowchart LR
@@ -69,10 +69,10 @@ Each entry reports its mode (API or Atom), state, last successful refresh time, 
 | Source | Selection | Refresh interval | Server credentials |
 | --- | --- | --- | --- |
 | KICK | Current streams by category ID | 90 seconds | `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET` |
-| YouTube | Video search with strict SafeSearch | 1 hour | `YOUTUBE_API_KEY` |
-| YouTube without a key | Recent [PokerStars](https://www.youtube.com/channel/UCGWkDcYbDKP9r--ym28YwAQ) or [ESL Counter-Strike](https://www.youtube.com/channel/UCPq2ETz4aAGo2Z-8JisDPIA) uploads | 15 minutes | None for `poker` and `cs2` |
+| YouTube | Live searches with strict SafeSearch plus public channel videos | Discovery 1 hour, status 5 minutes | `YOUTUBE_API_KEY` |
+| YouTube without a key | Recent [PokerStars](https://www.youtube.com/channel/UCGWkDcYbDKP9r--ym28YwAQ), [ESL Counter-Strike](https://www.youtube.com/channel/UCPq2ETz4aAGo2Z-8JisDPIA) and [Inside Asian Gaming](https://www.youtube.com/channel/UCtECIaiIEYDEPJ4-cJyXekg) | 15 minutes | None |
 
-The intervals are cache lifetimes. Requests refresh entries on demand. Both providers require credentials for `casino`. There is no automatic switch to another provider when a request fails.
+The intervals are cache lifetimes. Requests refresh entries on demand. Casino results are labeled 18+ in every mode. Atom items can include future events and never claim live status. When API checks fail but a public channel feed is available, the response includes `mode: atom` and a `fallback` label (`quota`, `auth` or `upstream`). Channel-specific failures leave other topics available.
 
 A synthetic response illustrates the shape of a card.
 
@@ -116,7 +116,7 @@ All times use RFC 3339 in UTC. Missing or unparseable dates are omitted. `fetche
 
 ### Isolation and quotas
 
-Each provider has a separate gate and backoff clock. Concurrent requests for the same feed share a successful refresh. KICK follows up to two cursor pages per request, removes repeated links and returns up to 24 items. This is a sample of a moving directory. YouTube uses one search page per refresh with a local limit of 90 calls per Pacific day, leaving room under the [default project quota](https://developers.google.com/youtube/data/determine_quota_cost). The local counter resets on restart and is independent on each replica. Configure project quotas before scaling.
+Each provider has a separate gate and backoff clock. Concurrent requests for the same feed share a successful refresh. KICK follows up to two cursor pages per request, removes repeated links and returns up to 24 items. This is a sample of a moving directory. With an API key, interactive requests use [search.list](https://developers.google.com/youtube/data/reference/rest/v3/search/list) with `eventType=live` and cache candidate IDs for one hour per topic. A single [videos.list](https://developers.google.com/youtube/data/reference/rest/v3/videos/list) call checks these and current uploads. Only public videos marked live with an actual start and no end can appear as broadcasts. Scheduled collection skips discovery and rechecks channel uploads and cached IDs. The local search limit is 90 requests per Pacific day, leaving room under the [default project quota](https://developers.google.com/youtube/data/determine_quota_cost). The local counter resets on restart and is independent on each replica. Configure project quotas before scaling.
 
 The service accepts up to 128 simultaneous feed requests. Provider responses must fit within 2 MiB. The server enforces a ten-second request budget, blocks upstream redirects and logs the provider, topic and status without OAuth payloads or remote error bodies.
 
@@ -139,13 +139,13 @@ This binds to `127.0.0.1` and adds Twitch to `/v1/status`. The local client cach
 
 ## Hosted answers and scheduled indexing
 
-In the hosted image Go is the only public listener. FastAPI builds short-lived SQLite FTS5 indexes from four feeds and retrieves up to three passages. Qwen writes a constrained answer with citations in Russian or English. The [engine](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/stream-rag.md) checks every reference against retrieved evidence. Neither the question nor feed metadata is sent to a separate AI provider. The model receives no provider credentials.
+In the hosted image Go is the only public listener. FastAPI builds short-lived SQLite FTS5 indexes from six feeds and retrieves up to three passages. Qwen writes a constrained answer with citations in Russian or English. The [engine](https://github.com/troyanoff97/riverscope-engine/blob/main/docs/stream-rag.md) checks every reference against retrieved evidence. Neither the question nor feed metadata is sent to a separate AI provider. The model receives no provider credentials.
 
 | Endpoint | Contract |
 | --- | --- |
 | `POST /v1/ask` | JSON question, 2–180 characters. The gateway allows up to 3 concurrent requests and 30 requests per minute per instance. |
 | [GET /v1/index](https://riverscope-collector.onrender.com/v1/index) | Model readiness, last complete collection cycle, counts and timestamps for each feed. |
-| `POST /v1/refresh` | An empty JSON object triggers a bounded refresh of the configured CS2 and poker feeds. One refresh per minute per instance. |
+| `POST /v1/refresh` | An empty JSON object triggers a bounded refresh of the configured CS2, poker and casino feeds. One refresh per minute per instance. |
 
 ```sh
 curl --max-time 105 -fsS https://riverscope-collector.onrender.com/v1/ask \
@@ -153,7 +153,7 @@ curl --max-time 105 -fsS https://riverscope-collector.onrender.com/v1/ask \
   -d '{"question":"Who is live now?","domain":"streams","provider":"kick","topic":"cs2","locale":"en"}'
 ```
 
-[GitHub Actions](.github/workflows/refresh.yml) requests and verifies a refresh at minutes 09 and 39 UTC. Each [run summary](https://github.com/troyanoff97/riverscope-collector/actions/workflows/refresh.yml) reports counts and UTC collection times without recording stream content or questions. The active worker also samples Kick every five minutes and YouTube every fifteen. The service rebuilds its current snapshot on startup. Free instances can sleep between jobs. [GitHub can delay scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) or suspend schedules after 60 days of repository inactivity. Brief broadcasts can be missed.
+[GitHub Actions](.github/workflows/refresh.yml) requests and verifies a refresh at minutes 09 and 39 UTC. Each [run summary](https://github.com/troyanoff97/riverscope-collector/actions/workflows/refresh.yml) reports counts and UTC collection times without recording stream content or questions. The active worker also checks all six feeds every five minutes, subject to cache lifetimes. The service rebuilds its current snapshot on startup. Free instances can sleep between jobs. [GitHub can delay scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) or suspend schedules after 60 days of repository inactivity. Brief broadcasts can be missed.
 
 ## Deployment
 
