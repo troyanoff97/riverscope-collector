@@ -3,18 +3,18 @@
 [![Go checks](https://github.com/troyanoff97/riverscope-collector/actions/workflows/ci.yml/badge.svg)](https://github.com/troyanoff97/riverscope-collector/actions/workflows/ci.yml)
 [**Open RiverScope**](https://troyanoff97.github.io/riverscope-engine/) · [Python engine](https://github.com/troyanoff97/riverscope-engine) · [Service health](https://riverscope-collector.onrender.com/healthz) · [YouTube sample](https://riverscope-collector.onrender.com/v1/live/youtube?topic=poker) · [Benchmark record](reports/loopback.json)
 
-RiverScope pairs an offline library of game data with a viewer for current broadcasts. This Go service downloads licensed archives, verifies their contents against a supplied checksum and serves short-lived discovery results from Twitch, YouTube and KICK.
+RiverScope pairs an offline library of game data with a viewer for current broadcasts. This Go service downloads licensed archives, verifies their contents against a supplied checksum and serves short-lived discovery results from YouTube and KICK.
 
 [![RiverScope pipeline with import totals and a measured loopback load test](docs/pipeline.png)](https://troyanoff97.github.io/riverscope-engine/#pipeline)
 
-The public deployment uses YouTube channel feeds for poker and CS2. Twitch and KICK require application credentials. The [pipeline viewer](https://troyanoff97.github.io/riverscope-engine/#pipeline) replays a recorded interruption, a rate limit and recovery of the same file.
+The public deployment lists [live KICK streams](https://troyanoff97.github.io/riverscope-engine/#live/kick) and recent YouTube uploads for poker and CS2. The collector uses application credentials for KICK and public channel feeds for YouTube. The [pipeline viewer](https://troyanoff97.github.io/riverscope-engine/#pipeline) replays a recorded interruption, a rate limit and recovery of the same file.
 
 ```mermaid
 flowchart LR
     A[Licensed archive] --> B[Resumable fetch]
     B --> C[File + SHA-256 manifest]
     C --> D[Python engine]
-    E[Twitch · YouTube · KICK] --> F[Separate caches by source]
+    E[YouTube · KICK] --> F[Separate caches by source]
     F --> G[Web viewer]
     D --> G
 ```
@@ -57,7 +57,7 @@ The CLI streams to disk, writes a small checkpoint, then calculates SHA-256 over
 
 ## Source health
 
-[Inspect the live status](https://riverscope-collector.onrender.com/v1/status) or run `curl -fsS http://127.0.0.1:8080/v1/status`. The endpoint reads an in-memory snapshot for each provider without acquiring a refresh slot or spending upstream quota.
+[Inspect the live status](https://riverscope-collector.onrender.com/v1/status) or run `curl -fsS http://127.0.0.1:8080/v1/status`. The public service lists only `youtube` and `kick`. The endpoint reads an in-memory snapshot for each enabled provider without acquiring a refresh slot or spending upstream quota.
 
 Each entry reports its mode (API or Atom), state, last successful refresh time, most recent topic and a bounded error label when applicable. A source in `backoff` reports a UTC `retry_at`. Once that time passes it can retry on demand. A successful refresh clears the error. The last success belongs to the provider and can precede a failed request on a different topic. Restarting the process resets these observations. `idle` means no refresh has been observed yet. `not_configured` indicates missing application credentials.
 
@@ -67,26 +67,24 @@ Each entry reports its mode (API or Atom), state, last successful refresh time, 
 
 | Source | Selection | Refresh interval | Server credentials |
 | --- | --- | --- | --- |
-| Twitch | Current streams by Helix game ID | 90 seconds | `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` |
-| Twitch with `&mode=clips` | Recent clips from a 24-hour window | 10 minutes | Same Twitch keys |
 | KICK | Current streams by category ID | 90 seconds | `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET` |
 | YouTube | Video search with strict SafeSearch | 1 hour | `YOUTUBE_API_KEY` |
 | YouTube without a key | Recent [PokerStars](https://www.youtube.com/channel/UCGWkDcYbDKP9r--ym28YwAQ) or [ESL Counter-Strike](https://www.youtube.com/channel/UCPq2ETz4aAGo2Z-8JisDPIA) uploads | 15 minutes | None for `poker` and `cs2` |
 
-The intervals are cache lifetimes. Requests refresh entries on demand. A `casino` request needs credentials on all three services. There is no automatic switch to another provider when a request fails.
+The intervals are cache lifetimes. Requests refresh entries on demand. Both providers require credentials for `casino`. There is no automatic switch to another provider when a request fails.
 
 A synthetic response illustrates the shape of a card.
 
 ```json
 {
-  "source": "twitch",
+  "source": "kick",
   "mode": "streams",
   "fetched_at": "2026-01-01T12:00:00Z",
   "items": [
     {
       "title": "Example stream",
       "channel": "Example",
-      "url": "https://www.twitch.tv/example",
+      "url": "https://kick.com/example",
       "thumbnail": "",
       "live": true
     }
@@ -94,7 +92,7 @@ A synthetic response illustrates the shape of a card.
 }
 ```
 
-Modes are `streams`, `clips`, `search` and `atom`. Only positive live signals set `live: true`. Atom lists uploads and has no reliable live status. When a provider flags mature material, the item additionally includes `mature: true`. Missing labels do not certify suitability. Keep age and region restrictions in place and direct viewers to the original platform.
+Public modes are `streams`, `search` and `atom`. Only positive live signals set `live: true`. Atom lists uploads and has no reliable live status. When a provider flags mature material, the item additionally includes `mature: true`. Missing labels do not certify suitability. Keep age and region restrictions in place and direct viewers to the original platform.
 
 | Status | Meaning |
 | --- | --- |
@@ -106,7 +104,7 @@ Modes are `streams`, `clips`, `search` and `atom`. Only positive live signals se
 
 ### Isolation and quotas
 
-Each provider has a separate gate and backoff clock. Concurrent requests for the same feed share a successful refresh. Twitch and KICK follow up to two cursor pages per request, remove repeated links and return up to 24 items. This is a sample of a moving directory. YouTube uses one search page per refresh with a local limit of 90 calls per Pacific day, leaving room under the [default project quota](https://developers.google.com/youtube/data/determine_quota_cost). The local counter resets on restart and is independent on each replica. Configure project quotas before scaling.
+Each provider has a separate gate and backoff clock. Concurrent requests for the same feed share a successful refresh. KICK follows up to two cursor pages per request, removes repeated links and returns up to 24 items. This is a sample of a moving directory. YouTube uses one search page per refresh with a local limit of 90 calls per Pacific day, leaving room under the [default project quota](https://developers.google.com/youtube/data/determine_quota_cost). The local counter resets on restart and is independent on each replica. Configure project quotas before scaling.
 
 The service accepts up to 128 simultaneous feed requests. Provider responses must fit within 2 MiB. The server enforces a ten-second request budget, blocks upstream redirects and logs the provider, topic and status without OAuth payloads or remote error bodies.
 
@@ -114,9 +112,18 @@ The service accepts up to 128 simultaneous feed requests. Provider responses mus
 
 Keep the UI grouped by provider with clear attribution and direct links. The archive pipeline is independent of platform feeds. Live metadata, video bytes and derived embeddings do not enter its long-term storage. Use your own authorized application credentials and publish a privacy notice for your deployment.
 
-- [Twitch registration](https://dev.twitch.tv/docs/authentication/register-app/), [Helix limits](https://dev.twitch.tv/docs/api/guide/) and [developer agreement](https://legal.twitch.com/en/legal/developer-agreement/)
 - [KICK setup](https://github.com/KickEngineering/KickDevDocs/blob/main/getting-started/kick-apps-setup.md), [public API schema](https://api.kick.com/swagger/doc.json) and [developer agreement](https://dev.kick.com/terms-of-service)
 - [YouTube search](https://developers.google.com/youtube/data/docs/search/list), [channel feeds](https://developers.google.com/youtube/data/guides/push_notifications) and [developer policies](https://developers.google.com/youtube/terms/developer-policies)
+
+### Optional local Twitch client
+
+The public service returns HTTP 404 (`unknown_source`) for `/v1/live/twitch`. To test the client on a workstation, supply `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET` in your environment and start the binary with both flags.
+
+```sh
+RIVERSCOPE_LOOPBACK=1 RIVERSCOPE_ENABLE_TWITCH=1 ./collector serve
+```
+
+This binds to `127.0.0.1` and adds Twitch to `/v1/status`. The local client caches streams for 90 seconds and recent clips (`&mode=clips`) for ten minutes. See [Twitch registration](https://dev.twitch.tv/docs/authentication/register-app/), [Helix limits](https://dev.twitch.tv/docs/api/guide/) and [developer agreement](https://legal.twitch.com/en/legal/developer-agreement/).
 
 ## Deployment
 

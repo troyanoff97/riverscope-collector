@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-var sourceNames = [...]string{"twitch", "youtube", "kick"}
-
 type sourceStatus struct {
 	State       string    `json:"state"`
 	Mode        string    `json:"mode"`
@@ -34,13 +32,8 @@ func (p *provider) publish(s sourceStatus) {
 }
 
 func sourceStatuses(providers map[string]*provider, now time.Time) map[string]sourceStatus {
-	result := make(map[string]sourceStatus, len(sourceNames))
-	for _, name := range sourceNames {
-		p := providers[name]
-		if p == nil {
-			result[name] = sourceStatus{State: "not_configured", Mode: "api"}
-			continue
-		}
+	result := make(map[string]sourceStatus, len(providers))
+	for name, p := range providers {
 		s := *p.status.Load()
 		if s.State == "backoff" && !now.Before(s.RetryAt) {
 			s.State = "error"

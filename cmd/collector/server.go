@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 	_ "time/tzdata"
@@ -230,17 +229,18 @@ func upstreamClient() *http.Client {
 	return &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-func serve(ctx context.Context) error {
-	c := upstreamClient()
-	providers := map[string]*provider{}
-	for _, name := range sourceNames {
-		prefix := strings.ToUpper(name)
-		id, key := os.Getenv(prefix+"_CLIENT_ID"), os.Getenv(prefix+"_CLIENT_SECRET")
-		if name == "youtube" {
-			key = os.Getenv("YOUTUBE_API_KEY")
-		}
-		providers[name] = newProvider(name, id, key, c)
+func serverProviders(c *http.Client, loopback bool) map[string]*provider {
+	providers := map[string]*provider{
+		"youtube": newProvider("youtube", "", os.Getenv("YOUTUBE_API_KEY"), c),
+		"kick":    newProvider("kick", os.Getenv("KICK_CLIENT_ID"), os.Getenv("KICK_CLIENT_SECRET"), c),
 	}
+	if loopback && os.Getenv("RIVERSCOPE_ENABLE_TWITCH") == "1" {
+		providers["twitch"] = newProvider("twitch", os.Getenv("TWITCH_CLIENT_ID"), os.Getenv("TWITCH_CLIENT_SECRET"), c)
+	}
+	return providers
+}
+
+func serve(ctx context.Context) error {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -249,9 +249,11 @@ func serve(ctx context.Context) error {
 		return errors.New("invalid PORT")
 	}
 	addr := ":" + port
-	if os.Getenv("RIVERSCOPE_LOOPBACK") == "1" {
+	loopback := os.Getenv("RIVERSCOPE_LOOPBACK") == "1"
+	if loopback {
 		addr = "127.0.0.1:" + port
 	}
+	providers := serverProviders(upstreamClient(), loopback)
 	server := &http.Server{Addr: addr, Handler: handler(providers, os.Getenv("ALLOWED_ORIGIN")), ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()

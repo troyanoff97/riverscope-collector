@@ -9,6 +9,38 @@ import (
 	"time"
 )
 
+func TestPublicSourcesAndLocalOptIn(t *testing.T) {
+	t.Setenv("YOUTUBE_API_KEY", "")
+	t.Setenv("KICK_CLIENT_ID", "")
+	t.Setenv("KICK_CLIENT_SECRET", "")
+	t.Setenv("TWITCH_CLIENT_ID", "fixture-id")
+	t.Setenv("TWITCH_CLIENT_SECRET", "fixture-secret")
+	for _, tc := range []struct {
+		loopback bool
+		optIn    string
+	}{{false, ""}, {false, "1"}, {true, ""}} {
+		t.Setenv("RIVERSCOPE_ENABLE_TWITCH", tc.optIn)
+		h := handler(serverProviders(nil, tc.loopback), "")
+		status := request(h, "/v1/status", "")
+		const want = `{"kick":{"state":"not_configured","mode":"api"},"youtube":{"state":"idle","mode":"atom"}}`
+		if status.Code != 200 || strings.TrimSpace(status.Body.String()) != want {
+			t.Fatalf("%+v: %s", tc, status.Body)
+		}
+		for _, path := range []string{"/v1/live/twitch?topic=poker", "/v1/live/twitch?topic=cs2&mode=clips"} {
+			w := request(h, path, "")
+			if w.Code != 404 || strings.TrimSpace(w.Body.String()) != `{"error":"unknown_source"}` {
+				t.Fatalf("%+v %s: %d %s", tc, path, w.Code, w.Body)
+			}
+		}
+	}
+	t.Setenv("RIVERSCOPE_ENABLE_TWITCH", "1")
+	t.Setenv("TWITCH_CLIENT_SECRET", "")
+	h := handler(serverProviders(nil, true), "")
+	if w := request(h, "/v1/live/twitch?topic=poker", ""); w.Code != 503 || !strings.Contains(w.Body.String(), "not_configured") {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
 func TestStatusNoUpstreamOrSecrets(t *testing.T) {
 	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 		t.Fatal("status must never fetch")
