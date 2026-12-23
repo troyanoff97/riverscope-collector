@@ -117,6 +117,10 @@ func imageURL(raw string) string {
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" {
 		return ""
 	}
+	switch u.Hostname() {
+	case "clips-media-assets.twitch.tv", "clips-media-assets2.twitch.tv":
+		return raw
+	}
 	for _, domain := range []string{"ytimg.com", "jtvnw.net", "kick.com", "kickcdn.com"} {
 		if u.Hostname() == domain || strings.HasSuffix(u.Hostname(), "."+domain) {
 			return raw
@@ -160,13 +164,18 @@ func (p *provider) query(ctx context.Context, t topic, clips bool) ([]item, erro
 	items := make([]item, 0, 24)
 	seen := make(map[string]bool)
 	var cursor string
+	var clipEnd time.Time
+	if clips {
+		// Keep the same time window for every cursor in this refresh.
+		clipEnd = time.Now().UTC()
+	}
 	for page := 0; page < 2; page++ {
 		var batch []item
 		var next string
 		if p.name == "kick" {
 			batch, next, err = p.kickPage(ctx, h, id, cursor)
 		} else {
-			batch, next, err = p.twitchPage(ctx, h, id, cursor, clips)
+			batch, next, err = p.twitchPage(ctx, h, id, cursor, clipEnd)
 		}
 		if err != nil {
 			return nil, err
@@ -188,12 +197,14 @@ func (p *provider) query(ctx context.Context, t topic, clips bool) ([]item, erro
 	return items, nil
 }
 
-func (p *provider) twitchPage(ctx context.Context, h http.Header, id, cursor string, clips bool) ([]item, string, error) {
+func (p *provider) twitchPage(ctx context.Context, h http.Header, id, cursor string, clipEnd time.Time) ([]item, string, error) {
 	q := url.Values{"game_id": {id}, "first": {"12"}}
 	path := "streams"
+	clips := !clipEnd.IsZero()
 	if clips {
 		path = "clips"
-		q.Set("started_at", time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339))
+		q.Set("started_at", clipEnd.Add(-24*time.Hour).Format(time.RFC3339))
+		q.Set("ended_at", clipEnd.Format(time.RFC3339))
 	}
 	if cursor != "" {
 		q.Set("after", cursor)

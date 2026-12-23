@@ -84,9 +84,10 @@ func TestProviders(t *testing.T) {
 	var tokens, pages atomic.Int32
 	c := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		q := r.URL.Query()
-		if r.URL.Path == "/oauth2/token" || r.URL.Path == "/oauth/token" {
+		if r.URL.String() == "https://id.twitch.tv/oauth2/token" || r.URL.String() == "https://id.kick.com/oauth/token" {
 			tokens.Add(1)
-			if r.Method != "POST" || r.FormValue("client_secret") != "private" || r.FormValue("grant_type") != "client_credentials" {
+			if r.Method != "POST" || r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" ||
+				r.FormValue("client_id") != "client" || r.FormValue("client_secret") != "private" || r.FormValue("grant_type") != "client_credentials" {
 				t.Error("bad app authentication")
 			}
 			return response(200, `{"access_token":"test","expires_in":3600}`), nil
@@ -96,6 +97,9 @@ func TestProviders(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/helix/games":
+			if q.Get("name") != "Poker" {
+				t.Error("wrong game name")
+			}
 			return response(200, `{"data":[{"id":"22","name":"Poker"}]}`), nil
 		case "/public/v2/categories":
 			if q.Get("name") != "Counter-Strike 2" {
@@ -112,10 +116,12 @@ func TestProviders(t *testing.T) {
 			}
 			return response(200, `{"data":[{"user_login":"one","user_name":"One","title":"Live","thumbnail_url":"https://static-cdn.jtvnw.net/{width}x{height}"}],"pagination":{"cursor":"cursor"}}`), nil
 		case "/helix/clips":
-			if q.Get("started_at") == "" {
-				t.Error("missing time window")
+			start, startErr := time.Parse(time.RFC3339, q.Get("started_at"))
+			end, endErr := time.Parse(time.RFC3339, q.Get("ended_at"))
+			if q.Get("game_id") != "22" || startErr != nil || endErr != nil || end.Sub(start) != 24*time.Hour {
+				t.Error("expected the same game and a 24-hour clip window")
 			}
-			return response(200, `{"data":[{"id":"sample","broadcaster_name":"One","title":"Great hand"}]}`), nil
+			return response(200, `{"data":[{"id":"sample","broadcaster_name":"One","title":"Great hand","thumbnail_url":"https://clips-media-assets.twitch.tv/123-preview-480x272.jpg"}]}`), nil
 		case "/public/v2/livestreams":
 			if q.Get("category_id") != "300" {
 				t.Error("wrong category")
@@ -141,7 +147,8 @@ func TestProviders(t *testing.T) {
 	}
 	wg.Wait()
 	clips, err := p.snapshot(t.Context(), "poker", true)
-	if err != nil || len(clips.Items) != 1 || clips.Items[0].Live || clips.Items[0].URL != "https://clips.twitch.tv/sample" {
+	if err != nil || len(clips.Items) != 1 || clips.Items[0].Live || clips.Items[0].URL != "https://clips.twitch.tv/sample" ||
+		clips.Items[0].Thumbnail != "https://clips-media-assets.twitch.tv/123-preview-480x272.jpg" {
 		t.Error(clips, err)
 	}
 	rows, err := k.snapshot(t.Context(), "cs2", false)
@@ -150,6 +157,44 @@ func TestProviders(t *testing.T) {
 	}
 	if tokens.Load() != 2 || pages.Load() != 2 {
 		t.Fatal("duplicate page or token fetch", tokens.Load(), pages.Load())
+	}
+}
+
+func TestClipThumbnailHosts(t *testing.T) {
+	const preview = "https://clips-media-assets2.twitch.tv/AT-cm%7C123-preview-480x272.jpg"
+	if imageURL(preview) != preview {
+		t.Error("missing clip preview")
+	}
+	for _, u := range []string{
+		"https://clips-media-assets.twitch.tv.invalid/preview.jpg",
+		"https://example.twitch.tv/preview.jpg",
+		"http://clips-media-assets.twitch.tv/preview.jpg",
+	} {
+		if imageURL(u) != "" {
+			t.Errorf("accepted %s", u)
+		}
+	}
+}
+
+func TestKickCasinoPagination(t *testing.T) {
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://id.kick.com/oauth/token":
+			return response(200, `{"access_token":"test","expires_in":3600}`), nil
+		case "https://api.kick.com/public/v2/categories?name=Slots+%26+Casino":
+			return response(200, `{"data":[{"id":1,"name":"Slots"},{"id":2,"name":"Slots & Casino"}]}`), nil
+		case "https://api.kick.com/public/v2/livestreams?category_id=2&limit=12":
+			return response(200, `{"data":[],"pagination":{"next_cursor":"abc+="}}`), nil
+		case "https://api.kick.com/public/v2/livestreams?category_id=2&cursor=abc%2B%3D&limit=12":
+			return response(200, `{"data":[{"channel":{"slug":"cards-2"},"broadcaster_user":{"username":"Cards"},"title":"Live","has_mature_content":true,"thumbnail":"https://images.kick.com/example.jpg"}],"pagination":{"next_cursor":""}}`), nil
+		}
+		return nil, errors.New("unexpected request")
+	})}
+	p := newProvider("kick", "client", "private", client)
+	f, err := p.snapshot(t.Context(), "casino", false)
+	want := item{"Live", "https://kick.com/cards-2", "Cards", "https://images.kick.com/example.jpg", true, true}
+	if err != nil || len(f.Items) != 1 || f.Items[0] != want {
+		t.Fatal(f, err)
 	}
 }
 
