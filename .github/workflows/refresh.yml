@@ -1,0 +1,75 @@
+name: Refresh stream index
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '9,39 * * * *'
+
+permissions: {}
+concurrency:
+  group: riverscope-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Refresh and verify all four feeds
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          from datetime import datetime, timezone
+          from http.client import HTTPException
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          endpoint = "https://riverscope-collector.onrender.com/v1/refresh"
+
+          def timestamp(value, max_age):
+              instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+              age = (datetime.now(timezone.utc) - instant).total_seconds()
+              if not -15 <= age <= max_age:
+                  raise ValueError("stale timestamp")
+              return instant.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+          def verify(result):
+              if result["ready"] is not True or result["failed"] != []:
+                  raise ValueError("incomplete cycle")
+              cycle = timestamp(result["last_cycle"], 180)
+              feeds = {(f["provider"], f["topic"]): f for f in result["feeds"]}
+              rows = [
+                  f"[RiverScope](https://troyanoff97.github.io/riverscope-engine/#live/kick) · {cycle}",
+                  "", "| Feed | Items | Collected |", "| --- | ---: | --- |",
+              ]
+              for provider, max_age in (("kick", 120), ("youtube", 1000)):
+                  for topic in ("cs2", "poker"):
+                      feed = feeds[provider, topic]
+                      count = feed["items"]
+                      if type(count) is not int or count < 0:
+                          raise ValueError("invalid count")
+                      stamp = timestamp(feed["fetched_at"], max_age)
+                      rows.append(f"| {provider} / {topic} | {count} | {stamp} |")
+              return "\n".join(rows)
+
+          # Allow a cold start, then leave a full minute between refresh requests.
+          for attempt, timeout in enumerate((105, 60, 55), 1):
+              if attempt > 1:
+                  time.sleep(62)
+              try:
+                  request = Request(endpoint, data=b"{}", headers={"Content-Type": "application/json"})
+                  with urlopen(request, timeout=timeout) as response:
+                      summary = verify(json.loads(response.read(102400)))
+                  break
+              except HTTPError as exc:
+                  print(f"Attempt {attempt}: HTTP {exc.code}")
+              except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                  print(f"Attempt {attempt}: unavailable or incomplete index")
+          else:
+              raise SystemExit("Unable to verify a fresh stream index")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              print(summary, file=output)
+          PY

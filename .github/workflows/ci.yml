@@ -26,8 +26,12 @@ jobs:
       - name: Build and smoke test the image
         run: |
           docker build -t riverscope-collector .
-          docker run -d --name collector -p 127.0.0.1:8080:8080 riverscope-collector
+          docker run -d --name collector --memory 512m --memory-swap 512m -p 127.0.0.1:8080:8080 riverscope-collector
           trap 'docker logs collector; docker rm -f collector' EXIT
-          curl -fsS --retry 12 --retry-all-errors --retry-delay 2 --max-time 5 \
+          curl -fsS --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 \
             -o "$RUNNER_TEMP/health.json" http://127.0.0.1:8080/healthz
           grep -q '"status":"ok"' "$RUNNER_TEMP/health.json"
+          curl -fsS --retry 8 --retry-all-errors --retry-delay 2 --max-time 55 \
+            -H 'Content-Type: application/json' -d '{"question":"wsop-85","domain":"archive"}' \
+            -o "$RUNNER_TEMP/answer.json" http://127.0.0.1:8080/v1/ask
+          jq -e '.mode == "hosted model · extractive" and .sources[0].id == "wsop-85" and (.answer | contains("Brian Rast"))' "$RUNNER_TEMP/answer.json"

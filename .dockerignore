@@ -2,3 +2,4 @@
 !go.mod
 !cmd/
 !cmd/**
+!start.sh

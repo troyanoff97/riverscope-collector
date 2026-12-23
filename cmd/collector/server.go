@@ -151,6 +151,7 @@ func message(w http.ResponseWriter, status int, code string) {
 }
 
 func handler(providers map[string]*provider, extra string) http.Handler {
+	routes := ragRoutes()
 	slots := make(chan struct{}, 128)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
@@ -204,21 +205,37 @@ func handler(providers map[string]*provider, extra string) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Vary", "Origin")
+		route := routes[r.URL.EscapedPath()]
+		method := http.MethodGet
+		if route != nil {
+			method = route.method
+		}
 		if origin := r.Header.Get("Origin"); origin != "" {
 			if !allowedOrigin(origin, extra) {
 				message(w, 403, "origin_denied")
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", method+", OPTIONS")
+			if method == http.MethodPost {
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			}
+		}
+		if route != nil && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
+			message(w, 400, "invalid_query")
+			return
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return
 		}
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", "GET, OPTIONS")
+		if r.Method != method {
+			w.Header().Set("Allow", method+", OPTIONS")
 			message(w, 405, "method_not_allowed")
+			return
+		}
+		if route != nil {
+			route.forward(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)
