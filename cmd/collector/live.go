@@ -12,15 +12,20 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type item struct {
-	Title     string `json:"title"`
-	URL       string `json:"url"`
-	Channel   string `json:"channel"`
-	Thumbnail string `json:"thumbnail"`
-	Live      bool   `json:"live"`
-	Mature    bool   `json:"mature,omitempty"`
+	Title       string `json:"title"`
+	URL         string `json:"url"`
+	Channel     string `json:"channel"`
+	Thumbnail   string `json:"thumbnail"`
+	Live        bool   `json:"live"`
+	Mature      bool   `json:"mature,omitempty"`
+	Language    string `json:"language,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 type feed struct {
@@ -42,6 +47,7 @@ var (
 	errSchema    = errors.New("unexpected upstream payload")
 	errThrottled = errors.New("rate limited")
 	validID      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,180}$`)
+	languageTag  = regexp.MustCompile(`^[a-zA-Z]{2,8}(-[a-zA-Z0-9]{1,8})*$`)
 )
 
 type httpFailure struct {
@@ -127,6 +133,33 @@ func imageURL(raw string) string {
 		}
 	}
 	return ""
+}
+
+func utcTimestamp(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil || t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func descriptionExcerpt(raw string) string {
+	var text strings.Builder
+	n := 0
+	for _, r := range raw {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+			continue
+		}
+		text.WriteRune(r)
+		n++
+		if n == 2000 {
+			break
+		}
+	}
+	return text.String()
 }
 
 func (p *provider) query(ctx context.Context, t topic, clips bool) ([]item, error) {
@@ -237,7 +270,10 @@ func (p *provider) twitchPage(ctx context.Context, h http.Header, id, cursor str
 			return nil, "", errSchema
 		}
 		img := strings.ReplaceAll(strings.ReplaceAll(r.Image, "{width}", "640"), "{height}", "360")
-		out = append(out, item{r.Title, base + slug, channel, imageURL(img), !clips, r.Mature})
+		out = append(out, item{
+			Title: r.Title, URL: base + slug, Channel: channel,
+			Thumbnail: imageURL(img), Live: !clips, Mature: r.Mature,
+		})
 	}
 	return out, res.Pagination.Cursor, nil
 }
@@ -253,6 +289,8 @@ func (p *provider) kickPage(ctx context.Context, h http.Header, id, cursor strin
 			Channel          struct{ Slug string }
 			User             struct{ Username string } `json:"broadcaster_user"`
 			Mature           bool                      `json:"has_mature_content"`
+			Language         string                    `json:"language_code"`
+			StartedAt        string                    `json:"started_at"`
 		}
 		Pagination struct {
 			Next string `json:"next_cursor"`
@@ -269,7 +307,14 @@ func (p *provider) kickPage(ctx context.Context, h http.Header, id, cursor strin
 		if !validID.MatchString(r.Channel.Slug) || r.User.Username == "" {
 			return nil, "", errSchema
 		}
-		out = append(out, item{r.Title, "https://kick.com/" + r.Channel.Slug, r.User.Username, imageURL(r.Thumbnail), true, r.Mature})
+		if len(r.Language) > 63 || !languageTag.MatchString(r.Language) {
+			r.Language = ""
+		}
+		out = append(out, item{
+			Title: r.Title, URL: "https://kick.com/" + r.Channel.Slug, Channel: r.User.Username,
+			Thumbnail: imageURL(r.Thumbnail), Live: true, Mature: r.Mature,
+			Language: r.Language, StartedAt: utcTimestamp(r.StartedAt),
+		})
 	}
 	return out, res.Pagination.Next, nil
 }
@@ -293,6 +338,7 @@ func (p *provider) youtube(ctx context.Context, term string) ([]item, error) {
 			ID      struct{ VideoID string }
 			Snippet struct {
 				Title, ChannelTitle, LiveBroadcastContent string
+				Description, PublishedAt                  string
 				Thumbnails                                struct{ Medium struct{ URL string } }
 			}
 		}
@@ -309,7 +355,11 @@ func (p *provider) youtube(ctx context.Context, term string) ([]item, error) {
 			return nil, errSchema
 		}
 		s := r.Snippet
-		out = append(out, item{s.Title, "https://www.youtube.com/watch?v=" + r.ID.VideoID, s.ChannelTitle, imageURL(s.Thumbnails.Medium.URL), s.LiveBroadcastContent == "live", false})
+		out = append(out, item{
+			Title: s.Title, URL: "https://www.youtube.com/watch?v=" + r.ID.VideoID, Channel: s.ChannelTitle,
+			Thumbnail: imageURL(s.Thumbnails.Medium.URL), Live: s.LiveBroadcastContent == "live",
+			Description: descriptionExcerpt(s.Description), PublishedAt: utcTimestamp(s.PublishedAt),
+		})
 	}
 	return out, nil
 }
@@ -336,11 +386,13 @@ func (p *provider) channelFeed(ctx context.Context, id string) ([]item, error) {
 	var doc struct {
 		XMLName xml.Name `xml:"feed"`
 		Entries []struct {
-			ID        string `xml:"videoId"`
-			Channel   string `xml:"channelId"`
-			Name      string `xml:"author>name"`
-			Title     string `xml:"title"`
-			Thumbnail struct {
+			ID          string `xml:"videoId"`
+			Channel     string `xml:"channelId"`
+			Name        string `xml:"author>name"`
+			Title       string `xml:"title"`
+			Published   string `xml:"published"`
+			Description string `xml:"group>description"`
+			Thumbnail   struct {
 				URL string `xml:"url,attr"`
 			} `xml:"group>thumbnail"`
 		} `xml:"entry"`
@@ -354,7 +406,11 @@ func (p *provider) channelFeed(ctx context.Context, id string) ([]item, error) {
 		if r.Channel != id || !validID.MatchString(r.ID) || r.Name == "" || r.Title == "" {
 			return nil, errSchema
 		}
-		out = append(out, item{r.Title, "https://www.youtube.com/watch?v=" + r.ID, r.Name, imageURL(r.Thumbnail.URL), false, false})
+		out = append(out, item{
+			Title: r.Title, URL: "https://www.youtube.com/watch?v=" + r.ID, Channel: r.Name,
+			Thumbnail:   imageURL(r.Thumbnail.URL),
+			Description: descriptionExcerpt(r.Description), PublishedAt: utcTimestamp(r.Published),
+		})
 	}
 	return out, nil
 }

@@ -16,6 +16,7 @@ flowchart LR
     C --> D[Python engine]
     E[YouTube · KICK] --> F[Separate caches by source]
     F --> G[Web viewer]
+    F -->|Temporary metadata index| D
     D --> G
 ```
 
@@ -63,7 +64,7 @@ Each entry reports its mode (API or Atom), state, last successful refresh time, 
 
 ## Live discovery
 
-`GET /v1/live/{source}?topic={topic}` accepts the fixed topics `poker`, `cs2` and `casino`. Each response contains one provider, its mode, a UTC fetch time and an array of cards. Clients should render all remote titles and channel names as plain text.
+`GET /v1/live/{source}?topic={topic}` accepts the fixed topics `poker`, `cs2` and `casino`. Each response contains one provider, its mode, a UTC fetch time and an array of cards. Treat remote titles, channel names and descriptions as untrusted plain text.
 
 | Source | Selection | Refresh interval | Server credentials |
 | --- | --- | --- | --- |
@@ -86,6 +87,8 @@ A synthetic response illustrates the shape of a card.
       "channel": "Example",
       "url": "https://kick.com/example",
       "thumbnail": "",
+      "language": "en",
+      "started_at": "2026-01-01T11:30:00Z",
       "live": true
     }
   ]
@@ -93,6 +96,15 @@ A synthetic response illustrates the shape of a card.
 ```
 
 Public modes are `streams`, `search` and `atom`. Only positive live signals set `live: true`. Atom lists uploads and has no reliable live status. When a provider flags mature material, the item additionally includes `mature: true`. Missing labels do not certify suitability. Keep age and region restrictions in place and direct viewers to the original platform.
+
+Optional fields support temporary local search in the [Python engine](https://github.com/troyanoff97/riverscope-engine). The engine can index the metadata by provider and return evidence with a link to the original channel or video. No video, audio or chat is downloaded.
+
+| Source | Optional fields |
+| --- | --- |
+| [KICK v2](https://api.kick.com/swagger/doc.json) | `language` from `language_code` and `started_at` for the current stream |
+| YouTube [channel feeds](https://developers.google.com/youtube/v3/guides/push_notifications) and [search results](https://developers.google.com/youtube/v3/docs/search) | `published_at` and `description` containing up to the first 2,000 Unicode code points of the publisher's description |
+
+All times use RFC 3339 in UTC. Missing or unparseable dates are omitted. `fetched_at` tells you when the collector refreshed the feed. A description is publisher metadata and provides no transcript of the recording.
 
 | Status | Meaning |
 | --- | --- |

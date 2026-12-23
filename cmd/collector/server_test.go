@@ -192,9 +192,54 @@ func TestKickCasinoPagination(t *testing.T) {
 	})}
 	p := newProvider("kick", "client", "private", client)
 	f, err := p.snapshot(t.Context(), "casino", false)
-	want := item{"Live", "https://kick.com/cards-2", "Cards", "https://images.kick.com/example.jpg", true, true}
+	want := item{
+		Title: "Live", URL: "https://kick.com/cards-2", Channel: "Cards",
+		Thumbnail: "https://images.kick.com/example.jpg", Live: true, Mature: true,
+	}
 	if err != nil || len(f.Items) != 1 || f.Items[0] != want {
 		t.Fatal(f, err)
+	}
+}
+
+func TestKickStreamMetadata(t *testing.T) {
+	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		return response(200, `{"data":[
+			{"channel":{"slug":"one"},"broadcaster_user":{"username":"One"},"language_code":"pt-BR","started_at":"2026-01-03T09:15:00-03:00"},
+			{"channel":{"slug":"two"},"broadcaster_user":{"username":"Two"},"language_code":"<bad>","started_at":"unknown"}
+		]}`), nil
+	})}
+	p := newProvider("kick", "", "", client)
+	rows, _, err := p.kickPage(t.Context(), nil, "1", "")
+	if err != nil || len(rows) != 2 {
+		t.Fatal(rows, err)
+	}
+	if rows[0].Language != "pt-BR" || rows[0].StartedAt != "2026-01-03T12:15:00Z" {
+		t.Error(rows[0])
+	}
+	raw, err := json.Marshal(rows[1])
+	if err != nil || string(raw) != `{"title":"","url":"https://kick.com/two","channel":"Two","thumbnail":"","live":true}` {
+		t.Error(string(raw), err)
+	}
+}
+
+func TestYouTubeSearchMetadata(t *testing.T) {
+	want := strings.Repeat("я", 1999) + "🎲"
+	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		return response(200, `{"items":[{"id":{"videoId":"abcdefghijk"},"snippet":{
+			"channelTitle":"Player","publishedAt":"2026-01-02T03:04:05.250Z","description":"\u0000`+want+`more"
+		}}]}`), nil
+	})}
+	p := newProvider("youtube", "", "fixture", client)
+	w := request(handler(map[string]*provider{"youtube": p}, ""), "/v1/live/youtube?topic=cs2", "")
+	var result struct {
+		Items []map[string]any `json:"items"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Items) != 1 {
+		t.Fatal(w.Code)
+	}
+	got := result.Items[0]
+	if got["published_at"] != "2026-01-02T03:04:05.25Z" || got["description"] != want {
+		t.Error("incorrect publication timestamp or Unicode excerpt")
 	}
 }
 
@@ -245,7 +290,15 @@ func TestAtomSnapshot(t *testing.T) {
 	dir := t.TempDir()
 	c := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		id := r.URL.Query().Get("channel_id")
-		body := fmt.Sprintf(`<feed xmlns:yt="urn:youtube" xmlns:media="urn:media"><entry><yt:channelId>%s</yt:channelId><yt:videoId>abcdefghijk</yt:videoId><title>A &amp; B</title><author><name>Channel</name></author><media:group><media:thumbnail url="https://i.ytimg.com/a.jpg"/></media:group></entry></feed>`, id)
+		body := fmt.Sprintf(`<feed xmlns:yt="urn:youtube" xmlns:media="urn:media"><entry>
+			<yt:channelId>%s</yt:channelId><yt:videoId>abcdefghijk</yt:videoId>
+			<title>A &amp; B</title><author><name>Channel</name></author>
+			<published>2026-01-02T03:04:05+05:00</published>
+			<media:group>
+				<media:thumbnail url="https://i.ytimg.com/a.jpg"/>
+				<media:description>CS2 &amp; poker&#10;Раунд 1</media:description>
+			</media:group>
+		</entry></feed>`, id)
 		return response(200, body), nil
 	})}
 	if err := exportFeeds(t.Context(), dir, c); err != nil {
@@ -262,6 +315,9 @@ func TestAtomSnapshot(t *testing.T) {
 	result, err := p.snapshot(t.Context(), "poker", false)
 	if err != nil || result.Mode != "atom" {
 		t.Error(result, err)
+	}
+	if len(result.Items) != 1 || result.Items[0].Description != "CS2 & poker\nРаунд 1" || result.Items[0].PublishedAt != "2026-01-01T22:04:05Z" {
+		t.Error(result)
 	}
 }
 
